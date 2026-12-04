@@ -291,22 +291,27 @@ async def test_tracker_prices_each_interval(
     await _tick(hass, freezer, tracker, NOW + 2 * FIVE)
     assert tracker.summary(NOW + 2 * FIVE)["import"]["amount"] == pytest.approx(0.2 + 0.99)
 
-    # No usable price: counted as unpriced energy. A sensor without a reading adds
-    # nothing until it reports again; a reading going down (a reset) drops the interval.
+    # No usable price: the side pauses (2.3.0b1), and its energy waits for the next
+    # price (within 15 minutes). A sensor without a reading adds nothing until it
+    # reports again; a reading going down (a reset) is never priced.
     _price(hass, GENERAL, "unavailable")
     _energy(hass, IMPORT, 102_000, "Wh")
     _energy(hass, EXPORT, "unavailable")
     await _tick(hass, freezer, tracker, NOW + 3 * FIVE)
     summary = tracker.summary(NOW + 3 * FIVE)
-    assert summary["import"]["unpriced_kwh"] == pytest.approx(0.5)
-    assert summary["import"]["amount"] == pytest.approx(1.19)
+    assert (summary["import"]["unpriced_kwh"], summary["import"]["amount"]) == (
+        0.0,
+        pytest.approx(1.19),
+    )
     assert summary["export"]["intervals"] == 2  # an interval without energy counts
+    _price(hass, GENERAL, 0.3)
+    assert tracker.summary(NOW + 3 * FIVE)["import"]["amount"] == pytest.approx(1.19 + 0.15)
     _energy(hass, IMPORT, 5, "Wh")
     _energy(hass, EXPORT, 50.4)
-    _price(hass, GENERAL, 0.3)
     await _tick(hass, freezer, tracker, NOW + 4 * FIVE)
     summary = tracker.summary(NOW + 4 * FIVE)
-    assert summary["import"]["kwh"] == pytest.approx(2.0)  # the reset interval is dropped
+    # The reset is dropped.
+    assert (summary["import"]["kwh"], summary["import"]["unpriced_kwh"]) == (pytest.approx(2.0), 0)
     assert summary["export"]["kwh"] == pytest.approx(0.4)
     assert summary["export"]["intervals"] == 3
     tracker.async_stop()
@@ -362,9 +367,11 @@ async def test_tracker_without_price_samples(
     await _tick(hass, freezer, tracker, NOW)
     _energy(hass, IMPORT, 101.0)
     await _tick(hass, freezer, tracker, NOW + FIVE)
-    assert tracker.summary(NOW + FIVE)["import"]["unpriced_kwh"] == pytest.approx(1.0)
+    assert tracker.summary(NOW + FIVE)["import"]["unpriced_kwh"] == 0.0  # waits (2.3.0b1)
     freezer.move_to(NOW + 2 * FIVE + timedelta(seconds=1))
     _price(hass, GENERAL, 0.2)
+    # No price since the first reading: that energy is not priced.
+    assert tracker.summary(NOW + 2 * FIVE)["import"]["unpriced_kwh"] == pytest.approx(1.0)
     _energy(hass, IMPORT, 102.0)
     await _tick(hass, freezer, tracker, NOW + 2 * FIVE + timedelta(seconds=2))
     assert tracker.summary(NOW + 2 * FIVE)["import"]["amount"] == pytest.approx(0.2)
@@ -418,6 +425,7 @@ async def test_tracker_days_history_and_restart(
     tracker.async_stop()
     restarted = _tracker(hass, export=False)
     await restarted.async_load()
+    _price(hass, GENERAL, 0.3)  # reported again: a price is stale after 15 minutes
     _energy(hass, IMPORT, 13.0)
     await _tick(hass, freezer, restarted, midnight + 3 * FIVE)
     assert restarted.summary(midnight + 3 * FIVE)["import"]["kwh"] == pytest.approx(2.0)
@@ -431,6 +439,8 @@ async def test_tracker_days_history_and_restart(
 
     # Down across midnight: the readings start afresh on the new day.
     later = midnight + timedelta(days=1, minutes=30)
+    freezer.move_to(later)
+    _price(hass, GENERAL, 0.3)
     _energy(hass, IMPORT, 20.0)
     await _tick(hass, freezer, restarted, later)
     assert restarted.summary(later)["import"]["kwh"] == 0.0
@@ -1083,6 +1093,8 @@ async def test_tracker_offset_corrected(
     later = NOW + 6 * FIVE
     freezer.move_to(later)
     _energy(hass, IMPORT, 102.0)
+    _price(hass, GENERAL, 0.40)  # reported again: a price is stale after 15 minutes
+    _price(hass, FEED_IN, 0.05)
     tracker = TodayTracker(
         hass,
         SITE_KEY,

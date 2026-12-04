@@ -79,6 +79,15 @@
       },
       "today_feed_in": {
         "default": "mdi:solar-power-variant"
+      },
+      "grid_cost_rate": {
+        "default": "mdi:cash-clock"
+      },
+      "grid_energy_cost": {
+        "default": "mdi:cash-multiple"
+      },
+      "today_net_grid_cost": {
+        "default": "mdi:cash-check"
       }
     }
   }

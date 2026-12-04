@@ -2327,7 +2327,36 @@ class AmberManager:
                 energy_sid=self._sid(side.channel, Metric.ENERGY),
                 before=nem_today(now),
             )
+        live = self.today.live(now)
+        result["live"] = {
+            **live,
+            "net_today": self.today.net_today(now)["net"],
+            "yesterday_net_vs_billed": self.net_comparison(now),
+        }
         return result
+
+    def net_comparison(self, now: datetime | None = None) -> dict[str, Any] | None:
+        """Yesterday's live net grid cost (section 24) against Amber's billed net (cost
+        minus compensation) on the grid meter's channels, once the day is imported."""
+        if self.today is None:
+            return None
+        now = now or _utcnow()
+        imp = self.today.sides[ROLE_IMPORT]
+        exp = self.today.sides.get(ROLE_EXPORT)
+        feed_in = (
+            exp.channel
+            if exp is not None
+            else next((c.identifier for c in self.ctx.channels if c.type == CHANNEL_FEED_IN), None)
+        )
+        return today_mod.compare_net(
+            self.today.history,
+            billed=self.store.day,
+            cost_sid=self._sid(imp.channel, Metric.COST),
+            import_sid=self._sid(imp.channel, Metric.ENERGY),
+            compensation_sid=self._sid(feed_in, Metric.COMPENSATION),
+            export_sid=self._sid(feed_in, Metric.ENERGY),
+            before=nem_today(now),
+        )
 
     def _bill_including_today(
         self, bill: dict[str, Any], today: dict[str, Any] | None

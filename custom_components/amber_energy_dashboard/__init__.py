@@ -35,6 +35,7 @@ from homeassistant.helpers import (
     issue_registry as ir,
 )
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import (
     async_call_later,
     async_track_device_registry_updated_event,
@@ -157,7 +158,13 @@ from .sources import (
 )
 from .statistics import ChannelConfig, build_specs
 from .storage import AmberStore, async_forget_chain
-from .today import STORE_VERSION as TODAY_STORE_VERSION, Side, TodayTracker, store_key
+from .today import (
+    STORE_VERSION as TODAY_STORE_VERSION,
+    Side,
+    TodayTracker,
+    live_signal,
+    store_key,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -747,9 +754,9 @@ async def _async_setup_site(
 def _today_tracker(
     hass: HomeAssistant, entry: AmberConfigEntry, sub: ConfigSubentry, manager: AmberManager
 ) -> TodayTracker | None:
-    """Today so far (section 22): the site's grid meter (import on a general channel)
-    priced at the general live price, and its export at the feed-in price when both are
-    there."""
+    """Today so far (section 22) and live grid cost (section 24): the site's grid meter
+    (import on a general channel) priced at the general live price, and its export at
+    the feed-in price when both are there."""
     meter = today_meter(entry, sub.data, site_options(sub))
     prices = manager.sources.prices
     if meter is None or CHANNEL_GENERAL not in prices:
@@ -772,6 +779,7 @@ def _today_tracker(
                 data[CONF_EXPORT_CHANNEL],
             )
         )
+    signal = live_signal(manager.site_key)
     return TodayTracker(
         hass,
         manager.site_key,
@@ -779,6 +787,8 @@ def _today_tracker(
         data[CONF_NAME],
         manager.publish,
         offset_w=lambda: (manager.calibration.get(meter.subentry_id) or {}).get("offset_w"),
+        on_live=lambda tick: async_dispatcher_send(hass, signal, tick),
+        export_unpriced=data.get(CONF_EXPORT_SENSOR) if len(sides) == 1 else None,
     )
 
 

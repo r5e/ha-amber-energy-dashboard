@@ -376,6 +376,15 @@
       },
       "today_feed_in": {
         "name": "Today's feed-in so far (estimated)"
+      },
+      "grid_cost_rate": {
+        "name": "Grid cost rate"
+      },
+      "grid_energy_cost": {
+        "name": "Grid energy cost"
+      },
+      "today_net_grid_cost": {
+        "name": "Today's net grid cost (estimated)"
       }
     }
   },

@@ -1,7 +1,10 @@
-"""Display-only sensors (DESIGN section 6).
+"""The integration's sensors.
 
-None of these has a state_class, so Home Assistant never compiles them into statistics.
-The Energy dashboard uses the external statistics, not these sensors.
+Display-only sensors (DESIGN section 6) have no state_class, so Home Assistant never
+compiles them into statistics; the Energy dashboard uses the external statistics, not
+these sensors. The exception is live grid cost (section 24, 2.3): its rate, running total
+and today's net cost have a state class, so Home Assistant compiles their 5-minute and
+hourly statistics for dashboards. They follow the site's tracker as it changes.
 """
 
 from collections import defaultdict
@@ -14,14 +17,16 @@ from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorEntity,
     SensorEntityDescription,
+    SensorStateClass,
 )
 from homeassistant.const import EntityCategory, UnitOfEnergy, UnitOfPower, UnitOfTime
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity, DataUpdateCoordinator
-from homeassistant.util import slugify
+from homeassistant.util import dt as dt_util, slugify
 
 from . import AmberConfigEntry, SiteRuntime, undetected_prices
 from .const import (
@@ -35,9 +40,10 @@ from .const import (
     SUBENTRY_GRID_METER,
 )
 from .devices import ENTITY_ID_PREFIX, async_site_entity_ids, site_link
-from .manager import STATUSES, OwnSensor
+from .manager import STATUSES, AmberManager, OwnSensor
 from .meters import mapping_device_info
 from .statistics import CURRENCY, Metric
+from .today import TodayTracker, live_signal
 
 PARALLEL_UPDATES = 0
 
@@ -281,6 +287,83 @@ _TODAY_IDS = {"today_cost": "today_cost_estimated", "today_feed_in": "today_feed
 """Entity IDs for Today so far, after the site's prefix (the names are long)."""
 
 
+@dataclass(frozen=True, kw_only=True)
+class LiveSensorDescription(SensorEntityDescription):
+    """A live grid cost sensor, computed from the site's tracker (section 24)."""
+
+    entity_id_suffix: str
+    """The entity ID after the site's prefix: part of the dashboard contract."""
+    value_fn: Callable[[TodayTracker, datetime], float | None]
+    attrs_fn: Callable[[TodayTracker, AmberManager, datetime], dict[str, Any]]
+    every_change: bool = True
+    """Write the state after every change, else only on the timer ticks (and when the
+    availability changes)."""
+
+
+def _rate(tracker: TodayTracker, now: datetime) -> float | None:
+    rate = tracker.rate(now)
+    return None if rate is None else round(rate, 4)
+
+
+def _rate_attrs(tracker: TodayTracker, _manager: AmberManager, _now: datetime) -> dict[str, Any]:
+    return {"basis": "last 5 minutes", "paused": tracker.paused}
+
+
+def _total_attrs(tracker: TodayTracker, _manager: AmberManager, now: datetime) -> dict[str, Any]:
+    return {k: v for k, v in tracker.live(now).items() if k not in ("total", "rate")}
+
+
+def _net_attrs(tracker: TodayTracker, manager: AmberManager, now: datetime) -> dict[str, Any]:
+    net = tracker.net_today(now)
+    live = tracker.live(now)
+    return {
+        **{k: v for k, v in net.items() if k not in ("net", "last_reset")},
+        "export_priced": live["export_priced"],
+        "meter": live["meter"],
+        "offset_w": live["offset_w"],
+        "paused": live["paused"],
+        "yesterday_estimate_vs_billed": manager.net_comparison(now),
+    }
+
+
+LIVE_SENSORS = (
+    LiveSensorDescription(
+        key="grid_cost_rate",
+        translation_key="grid_cost_rate",
+        entity_id_suffix="grid_cost_rate",
+        native_unit_of_measurement=f"{CURRENCY}/h",
+        state_class=SensorStateClass.MEASUREMENT,
+        suggested_display_precision=2,
+        value_fn=_rate,
+        attrs_fn=_rate_attrs,
+        every_change=False,
+    ),
+    LiveSensorDescription(
+        key="grid_energy_cost",
+        translation_key="grid_energy_cost",
+        entity_id_suffix="grid_energy_cost",
+        device_class=SensorDeviceClass.MONETARY,
+        native_unit_of_measurement=CURRENCY,
+        state_class=SensorStateClass.TOTAL,
+        suggested_display_precision=2,
+        value_fn=lambda tracker, now: round(tracker.total(now), 6),
+        attrs_fn=_total_attrs,
+    ),
+    LiveSensorDescription(
+        key="today_net_grid_cost",
+        translation_key="today_net_grid_cost",
+        entity_id_suffix="today_net_grid_cost_estimated",
+        device_class=SensorDeviceClass.MONETARY,
+        native_unit_of_measurement=CURRENCY,
+        state_class=SensorStateClass.TOTAL,
+        suggested_display_precision=2,
+        value_fn=lambda tracker, now: round(tracker.net_today(now)["net"], 6),
+        attrs_fn=_net_attrs,
+    ),
+)
+""""Grid cost rate", "Grid energy cost" and "Today's net grid cost (estimated)"."""
+
+
 def _remove(hass: HomeAssistant, site: str, descriptions: tuple[Any, ...]) -> None:
     """Remove sensors of a feature that is off, rather than leave them unavailable."""
     registry = er.async_get(hass)
@@ -433,33 +516,10 @@ async def async_setup_entry(
         first = False
 
 
-async def _async_add_site_sensors(
-    hass: HomeAssistant,
-    entry: AmberConfigEntry,
-    site_runtime: SiteRuntime,
-    async_add_entities: AddConfigEntryEntitiesCallback,
-    *,
-    pinned_ids: bool,
-) -> None:
-    """One site's sensors, and its mappings'. Only the entry's first site asks for the
-    2.1.0 entity IDs; a further site's follow its device's name."""
-    manager = site_runtime.manager
+def _yesterday_descriptions(manager: AmberManager) -> list[AmberSensorDescription]:
+    """Yesterday's energy and cost (or compensation) per channel."""
     channel_types = {c.identifier: c.type for c in manager.ctx.channels}
-    descriptions: list[AmberSensorDescription] = list(STATUS_SENSORS)
-    site = manager.ctx.site_id
-    for enabled, group in (
-        (manager.bill is not None, BILL_SENSORS),
-        (manager.allowance is not None, ALLOWANCE_SENSORS),
-    ):
-        if enabled:
-            descriptions.extend(group)
-        else:
-            _remove(hass, site, group)
-    today_roles = set(manager.today.sides) if manager.today is not None else set()
-    descriptions.extend(d for role, d in TODAY_SENSORS.items() if role in today_roles)
-    if not undetected_prices(entry, site_runtime):  # else kept for a price found later
-        _remove(hass, site, tuple(d for r, d in TODAY_SENSORS.items() if r not in today_roles))
-    added_today = set(today_roles)
+    result: list[AmberSensorDescription] = []
     for spec in manager.ctx.specs:
         if spec.channel is None:
             continue
@@ -482,7 +542,7 @@ async def _async_add_site_sensors(
                 if channel_types[ident] == CHANNEL_FEED_IN
                 else "yesterday_cost"
             )
-        descriptions.append(
+        result.append(
             AmberSensorDescription(
                 key=key,
                 translation_key=translation_key,
@@ -494,30 +554,83 @@ async def _async_add_site_sensors(
                 attrs_fn=_yesterday_attrs,
             )
         )
+    return result
+
+
+async def _async_add_site_sensors(
+    hass: HomeAssistant,
+    entry: AmberConfigEntry,
+    site_runtime: SiteRuntime,
+    async_add_entities: AddConfigEntryEntitiesCallback,
+    *,
+    pinned_ids: bool,
+) -> None:
+    """One site's sensors, and its mappings'. Only the entry's first site asks for the
+    2.1.0 entity IDs; a further site's follow its device's name."""
+    manager = site_runtime.manager
+    descriptions: list[AmberSensorDescription] = list(STATUS_SENSORS)
+    site = manager.ctx.site_id
+    for enabled, group in (
+        (manager.bill is not None, BILL_SENSORS),
+        (manager.allowance is not None, ALLOWANCE_SENSORS),
+    ):
+        if enabled:
+            descriptions.extend(group)
+        else:
+            _remove(hass, site, group)
+    today_roles = set(manager.today.sides) if manager.today is not None else set()
+    descriptions.extend(d for role, d in TODAY_SENSORS.items() if role in today_roles)
+    if not undetected_prices(entry, site_runtime):  # else kept for a price found later
+        _remove(hass, site, tuple(d for r, d in TODAY_SENSORS.items() if r not in today_roles))
+        if manager.today is None:
+            _remove(hass, site, LIVE_SENSORS)
+    added_today = set(today_roles)
+    descriptions.extend(_yesterday_descriptions(manager))
     entity_ids = await async_site_entity_ids(hass, "sensor", descriptions) if pinned_ids else {}
     device = dr.async_get(hass).async_get(site_runtime.device_id)
     prefix = slugify(ENTITY_ID_PREFIX if pinned_ids or device is None else device.name)
     entity_ids.update({key: f"sensor.{prefix}_{name}" for key, name in _TODAY_IDS.items()})
+    live_added = manager.today is not None
+
+    def _live_sensors() -> list[LiveCostSensor]:
+        return [
+            LiveCostSensor(manager, site, d, f"sensor.{prefix}_{d.entity_id_suffix}")
+            for d in LIVE_SENSORS
+        ]
+
     async_add_entities(
-        (
-            AmberSensor(
-                manager.coordinator, site, description, entity_id=entity_ids.get(description.key)
-            )
-            for description in descriptions
-        ),
+        [
+            *(
+                AmberSensor(
+                    manager.coordinator,
+                    site,
+                    description,
+                    entity_id=entity_ids.get(description.key),
+                )
+                for description in descriptions
+            ),
+            *(_live_sensors() if live_added else ()),
+        ],
         config_subentry_id=site_runtime.subentry_id,
     )
 
     @callback
     def _add_today_sensors() -> None:
-        """Today so far's sensors for a live price found after setup (2.2.0-dev4)."""
+        """Today so far's and live grid cost's sensors for a live price found after
+        setup (2.2.0-dev4)."""
+        nonlocal live_added
         roles = set(manager.today.sides) if manager.today is not None else set()
         new = [TODAY_SENSORS[role] for role in sorted(roles - added_today)]
         added_today.update(roles)
+        live = [] if live_added or manager.today is None else _live_sensors()
+        live_added = live_added or bool(live)
         async_add_entities(
             [
-                AmberSensor(manager.coordinator, site, d, entity_id=entity_ids.get(d.key))
-                for d in new
+                *(
+                    AmberSensor(manager.coordinator, site, d, entity_id=entity_ids.get(d.key))
+                    for d in new
+                ),
+                *live,
             ],
             config_subentry_id=site_runtime.subentry_id,
         )
@@ -595,3 +708,72 @@ class AmberSensor(CoordinatorEntity[DataUpdateCoordinator[dict[str, Any]]], Sens
     def extra_state_attributes(self) -> dict[str, Any] | None:
         """Extra context (last run details, or the date a 'yesterday' value is for)."""
         return self.entity_description.attrs_fn(self.coordinator.data)
+
+
+class LiveCostSensor(SensorEntity):
+    """A live grid cost sensor (section 24): follows the site's tracker, which may be
+    replaced (a live price found after setup) without a reload."""
+
+    entity_description: LiveSensorDescription
+    _attr_has_entity_name = True
+    _attr_should_poll = False
+
+    def __init__(
+        self, manager: AmberManager, site: str, description: LiveSensorDescription, entity_id: str
+    ) -> None:
+        """Initialise the sensor on the site's device (``entity_id`` is only a suggestion
+        for a new one)."""
+        self._manager = manager
+        self.entity_description = description
+        self.entity_id = entity_id
+        self._attr_unique_id = f"{site}_{description.key}"
+        self._attr_device_info = site_link(site)
+        self._written_available: bool | None = None
+
+    async def async_added_to_hass(self) -> None:
+        """Follow the tracker's changes."""
+        self.async_on_remove(
+            async_dispatcher_connect(self.hass, live_signal(self._manager.site_key), self._live)
+        )
+
+    @callback
+    def _live(self, tick: bool) -> None:
+        if (
+            self.entity_description.every_change
+            or tick
+            or self.available != self._written_available
+        ):
+            self._written_available = self.available
+            self.async_write_ha_state()
+
+    @property
+    def available(self) -> bool:
+        """Available while the site has a tracker; the rate also needs every input (it is
+        unavailable while one is unavailable or stale)."""
+        tracker = self._manager.today
+        if tracker is None:
+            return False
+        return not (self.entity_description.key == "grid_cost_rate" and tracker.paused)
+
+    @property
+    def native_value(self) -> float | None:
+        """The current value."""
+        tracker = self._manager.today
+        assert tracker is not None  # unavailable otherwise
+        return self.entity_description.value_fn(tracker, dt_util.utcnow())
+
+    @property
+    def last_reset(self) -> datetime | None:
+        """Today's net cost starts again at the start of each NEM day."""
+        tracker = self._manager.today
+        if self.entity_description.key != "today_net_grid_cost" or tracker is None:
+            return None
+        return tracker.net_today(dt_util.utcnow())["last_reset"]
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        """The inputs, what is paused, and the lifetime or today's breakdown."""
+        tracker = self._manager.today
+        if tracker is None:
+            return None
+        return self.entity_description.attrs_fn(tracker, self._manager, dt_util.utcnow())

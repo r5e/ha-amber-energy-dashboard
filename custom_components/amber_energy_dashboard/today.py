@@ -1,32 +1,43 @@
-"""Today so far (DESIGN section 22, 2.2.0-dev3): today's import cost and feed-in credit,
-estimated live from a grid meter and the live price. Display only: never written into
-long-term statistics.
+"""Live grid cost and Today so far (DESIGN sections 22 and 24): one tracker per site,
+reading the site's grid meter (Today so far's) and the live prices. Never written into
+the integration's own statistics; the live grid cost sensors have a state class, so Home
+Assistant compiles theirs (2.3).
 
-Every 5 minutes (on the NEM interval boundaries) each side's energy since the previous
-boundary is read from the grid meter's mapped sensor (import, and export when the meter
-has one) and priced at the live price that was in effect at the end of the interval
-(the last price state before the boundary). Days are NEM days, as Amber bills them.
+**Moment by moment** (2.3.0b1): whenever the meter's import or export counter changes
+(or a price changes, or the 60-second tick runs), each side's increase since the last
+accepted reading is priced at that side's live price at that moment: the import at the
+general price (a cost), the export at the feed-in price (a credit: both Amber Express and
+Amber Electric give the feed-in price positive when you are paid, so a negative feed-in
+price makes exporting cost money). The running total (import cost minus export credit)
+is current at all times, so Home Assistant's 5-minute statistics put each change in the
+right bucket.
 
-- A sensor that is unavailable at a boundary contributes nothing then; its energy counts
-  at the next boundary it reports, priced at that interval's price.
-- Energy with no usable price (the price sensor unavailable, or in an unknown unit) is
-  counted as ``unpriced_kwh``, not priced.
-- A sensor reading that goes down (a meter reset) drops that interval.
-- After a restart within the same day, the energy used while Home Assistant was down is
-  priced at the first interval's price. Across midnight it is dropped (which day it
-  belongs to is unknown).
+**Failing safe:**
 
-**Calibration offset** (2.2.0): the estimate applies the grid meter's calibration offset
-(the offset, in W, times the interval's length, added to the import while the interval
-imports more than it exports, else taken from the export). An interval without a known
-offset counts as measured. Each side also keeps the raw estimate (the meter's energy as
-measured), for comparison: in production the corrected estimate was the closer one.
+- A side pauses while its counter is unavailable (or not a number, or not energy) or its
+  price is unavailable or **stale** (not reported for 15 minutes). Its last accepted
+  reading is kept; nothing is assumed.
+- When it resumes within 15 minutes of its last good moment (including a restart of
+  Home Assistant), the energy since is priced at the first price afterwards. After a
+  longer gap the energy is not priced: it is counted as ``unpriced_kwh``.
+- A counter that goes down (a reset, a replaced meter) moves the baseline; the step is
+  never priced.
+
+**Calibration offset** (2.2.0, unchanged in value): the grid meter's offset (W) times the
+time is added to the import while the 5-minute interval imports at least as much as it
+exports, else taken from the export (``offset_corrected``), decided per 5-minute
+interval (UTC boundaries) as in 2.2.0. Between boundaries the open interval's correction
+so far is included provisionally (so the total keeps moving during flat periods); at each
+boundary it is committed. Without a known offset, the energy counts as measured.
+
+**Today so far** reads the same totals: each side's day totals (raw and offset-corrected)
+on NEM days, with a 14-day history for the comparison with the billed day.
 
 The state is kept in a small Store of its own (saved at most every 30 s, and when Home
-Assistant stops), with each finished day's estimate for 14 days, so it can be compared
-with the billed day once Amber's data arrives.
+Assistant stops).
 """
 
+from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -38,9 +49,10 @@ from homeassistant.core import CALLBACK_TYPE, Event, EventStateChangedData, Home
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.event import async_track_state_change_event, async_track_utc_time_change
 from homeassistant.helpers.storage import Store
+from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_conversion import EnergyConverter
 
-from .const import DOMAIN, NEM_TZ
+from .const import DOMAIN, NEM_TZ, ROLE_EXPORT, ROLE_IMPORT
 from .importer import nem_day_start
 from .sources import price_from_state
 
@@ -49,11 +61,27 @@ INTERVALS_PER_DAY: Final = 288
 HISTORY_DAYS: Final = 14
 SAVE_DELAY: Final = 30
 STORE_VERSION: Final = 1
+GAP_LIMIT: Final = timedelta(minutes=15)
+"""Energy after a pause up to this long is priced at the first price afterwards; after a
+longer one it is not priced."""
+PRICE_STALE: Final = timedelta(minutes=15)
+"""A price not reported for longer than this is stale (Amber Express and Amber Electric
+report every minute or so)."""
+RATE_WINDOW: Final = timedelta(minutes=5)
+RATE_MIN_SPAN: Final = timedelta(minutes=1)
+UNAVAILABLE: Final = "unavailable"
+STALE: Final = "stale"
 
 
 def store_key(site_key: str) -> str:
     """The tracker's Store, next to the site's."""
     return f"{DOMAIN}.{site_key}_today"
+
+
+def live_signal(site_key: str) -> str:
+    """The dispatcher signal the site's tracker sends after every change (with True
+    for a timer tick); the live grid cost sensors follow it."""
+    return f"{DOMAIN}_live_{site_key}"
 
 
 def interval_end(moment: datetime) -> datetime:
@@ -88,9 +116,11 @@ _TOTALS: Final = (
     "estimate_amount",
     "corrected_intervals",
 )
-"""Each side's day totals. kwh and amount are raw (as measured); estimate_kwh and
-estimate_amount have the calibration offset applied in the corrected_intervals that had
-one (raw in the others)."""
+"""Each side's day totals. kwh and amount are raw (as measured, priced energy only);
+estimate_kwh and estimate_amount have the calibration offset applied in the
+corrected_intervals that had one (raw in the others)."""
+_LIVE: Final = ("reading", "entity_id", "good_at", "price")
+"""Each side's live state (not part of a day's totals)."""
 
 
 def _empty_side(entity_id: str | None = None) -> dict[str, Any]:
@@ -104,7 +134,13 @@ def _empty_side(entity_id: str | None = None) -> dict[str, Any]:
         "corrected_intervals": 0,
         "reading": None,
         "entity_id": entity_id,
+        "good_at": None,
+        "price": None,
     }
+
+
+def _empty_lifetime() -> dict[str, float]:
+    return {"kwh": 0.0, "amount": 0.0, "unpriced_kwh": 0.0}
 
 
 def upgraded(record: Mapping[str, Any]) -> dict[str, Any]:
@@ -145,8 +181,13 @@ def offset_corrected(deltas: Mapping[str, float], correction: float) -> dict[str
     return {"import": imp, "export": exp}
 
 
+def _sign(role: str) -> float:
+    """An amount's sign in the net total: import costs, export earns."""
+    return 1.0 if role == ROLE_IMPORT else -1.0
+
+
 class TodayTracker:
-    """A site's Today so far."""
+    """A site's live grid cost and Today so far (one engine, so they always agree)."""
 
     def __init__(
         self,
@@ -157,22 +198,43 @@ class TodayTracker:
         on_update: Callable[[], None],
         *,
         offset_w: Callable[[], float | None] = lambda: None,
+        on_live: Callable[[bool], None] = lambda _tick: None,
+        export_unpriced: str | None = None,
     ) -> None:
         """Create the tracker (call async_start to begin). ``offset_w`` gives the grid
-        meter's current calibration offset (W), or None."""
+        meter's current calibration offset (W), or None. ``on_update`` runs after each
+        5-minute boundary, ``on_live`` after every change (with True for a timer tick).
+        ``export_unpriced`` is the meter's export sensor when it has no feed-in price."""
         self.hass = hass
         self._offset_w = offset_w
         self.sides = {side.role: side for side in sides}
         self.meter_name = meter_name
+        self.export_unpriced = export_unpriced
         self._on_update = on_update
+        self._on_live = on_live
         self._store: Store[dict[str, Any]] = Store(
             hass, STORE_VERSION, store_key(site_key), atomic_writes=True
         )
-        self._data: dict[str, Any] = {"day": None, "last_tick": None, "sides": {}, "history": {}}
-        self._prices: dict[str, list[tuple[float, float | None]]] = {r: [] for r in self.sides}
-        """Each side's price samples since the last boundary: (time, $/kWh or None)."""
+        self._data: dict[str, Any] = self._fresh({})
+        self._paused: dict[str, dict[str, str]] = {}
+        """Each side's inputs that pause it now: entity ID -> unavailable or stale."""
+        self._samples: deque[tuple[datetime, float]] = deque()
+        """(time, total) after each evaluation, for the rate."""
         self._unsubs: list[CALLBACK_TYPE] = []
         self._removed = False
+
+    @staticmethod
+    def _fresh(data: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            "day": data.get("day"),
+            "last_tick": data.get("last_tick"),
+            "sides": dict(data.get("sides") or {}),
+            "history": dict(data.get("history") or {}),
+            "interval": dict(data.get("interval") or {}),
+            "total": data.get("total", 0.0),
+            "lifetime": dict(data.get("lifetime") or {}),
+            "since": data.get("since"),
+        }
 
     @property
     def history(self) -> dict[str, dict[str, Any]]:
@@ -180,14 +242,9 @@ class TodayTracker:
         return self._data["history"]
 
     async def async_load(self) -> None:
-        """Load the saved state; a side whose sensor changed starts afresh."""
-        data = await self._store.async_load() or {}
-        self._data = {
-            "day": data.get("day"),
-            "last_tick": data.get("last_tick"),
-            "sides": dict(data.get("sides") or {}),
-            "history": dict(data.get("history") or {}),
-        }
+        """Load the saved state; a side whose sensor changed starts afresh. A state saved
+        by 2.2 has no good moment per side: its last boundary is taken."""
+        self._data = self._fresh(await self._store.async_load() or {})
         for role, side in self.sides.items():
             saved = self._data["sides"].get(role)
             saved = None if saved is None else upgraded(saved)
@@ -197,38 +254,44 @@ class TodayTracker:
                     fresh.update({k: v for k, v in saved.items() if k in _TOTALS})
                 self._data["sides"][role] = fresh
             else:
-                self._data["sides"][role] = {**_empty_side(side.energy_entity), **saved}
+                record = {**_empty_side(side.energy_entity), **saved}
+                if "good_at" not in saved and record["reading"] is not None:
+                    record["good_at"] = self._data["last_tick"]
+                self._data["sides"][role] = record
+            self._data["lifetime"].setdefault(role, _empty_lifetime())
+        self._data["interval"] = {
+            r: v for r, v in self._data["interval"].items() if r in self.sides
+        }
 
     @callback
     def async_start(self) -> None:
-        """Follow the price sensors and tick on each 5-minute boundary."""
+        """Follow the meter's counters and the prices; tick every minute (just before
+        it ends) and on each 5-minute boundary. Every side is evaluated at once."""
+        roles: dict[str, list[str]] = {}
         for role, side in self.sides.items():
-            state = self.hass.states.get(side.price_entity)
-            if state is not None:
-                self._prices[role].append((state.last_updated.timestamp(), price_from_state(state)))
-        by_price: dict[str, list[str]] = {}
-        for role, side in self.sides.items():
-            by_price.setdefault(side.price_entity, []).append(role)
+            for entity_id in (side.energy_entity, side.price_entity):
+                roles.setdefault(entity_id, []).append(role)
 
         @callback
-        def _price_changed(event: Event[EventStateChangedData]) -> None:
-            state = event.data["new_state"]
-            if state is None:
-                return
-            for role in by_price.get(event.data["entity_id"], []):
-                self._prices[role].append((state.last_updated.timestamp(), price_from_state(state)))
+        def _changed(event: Event[EventStateChangedData]) -> None:
+            self.async_update(dt_util.utcnow(), roles=roles[event.data["entity_id"]])
 
-        self._unsubs.append(
-            async_track_state_change_event(self.hass, list(by_price), _price_changed)
-        )
+        self._unsubs.append(async_track_state_change_event(self.hass, sorted(roles), _changed))
+
+        @callback
+        def _minute(now: datetime) -> None:
+            self.async_update(now, tick=True)
 
         @callback
         def _tick(now: datetime) -> None:
             self.async_tick(now)
 
+        self._unsubs.append(async_track_utc_time_change(self.hass, _minute, second=59))
         self._unsubs.append(
             async_track_utc_time_change(self.hass, _tick, minute=range(0, 60, 5), second=0)
         )
+        # The baselines now; after a restart, what was used meanwhile (within the limit).
+        self.async_update(dt_util.utcnow())
 
     @callback
     def async_stop(self) -> None:
@@ -252,6 +315,8 @@ class TodayTracker:
         self._removed = True
         await self._store.async_remove()
 
+    # --- inputs -------------------------------------------------------------------------
+
     def _reading(self, entity_id: str) -> float | None:
         """The sensor's reading in kWh, or None when it has none."""
         state = self.hass.states.get(entity_id)
@@ -266,80 +331,238 @@ class TodayTracker:
         except ValueError, HomeAssistantError:
             return None
 
-    def _price_for(self, role: str, end: datetime) -> float | None:
-        """The price in effect at the end of the interval ending at ``end``: the last
-        sample before it (else the first after it, at startup). Older samples are dropped."""
-        samples = self._prices[role]
-        if not samples:
+    def _price(self, entity_id: str, now: datetime, paused: dict[str, str]) -> float | None:
+        """The live price in $/kWh, or None (recorded in ``paused``) when it is
+        unavailable or stale."""
+        state = self.hass.states.get(entity_id)
+        value = price_from_state(state)
+        if value is None:
+            paused[entity_id] = UNAVAILABLE
             return None
-        before = [i for i, (at, _) in enumerate(samples) if at < end.timestamp()]
-        index = before[-1] if before else 0
-        del samples[:index]
-        return samples[0][1]
+        assert state is not None  # price_from_state gives None without a state
+        if now - state.last_reported > PRICE_STALE:
+            paused[entity_id] = STALE
+            return None
+        return value
+
+    @property
+    def paused(self) -> dict[str, str]:
+        """The inputs that pause a side now: entity ID -> unavailable or stale."""
+        return {k: v for side in self._paused.values() for k, v in side.items()}
+
+    # --- the engine ---------------------------------------------------------------------
+
+    @callback
+    def async_update(
+        self, now: datetime, *, tick: bool = False, roles: list[str] | None = None
+    ) -> None:
+        """Price what the counters have added since their last accepted readings: the
+        sides in ``roles`` (a state change of their counter or price), or all of them
+        (the minute tick)."""
+        self._advance_day(nem_date(now).isoformat())
+        self._evaluate(now, roles)
+        self._after(now, tick=tick)
 
     @callback
     def async_tick(self, now: datetime) -> None:
-        """Price the interval ending at the boundary at or before ``now``."""
+        """The 5-minute boundary at or before ``now``: the readings now belong to the
+        interval ending there, whose offset correction is then committed."""
         end = interval_end(now)
-        start = end - INTERVAL
-        day = nem_date(start).isoformat()
-        last_tick = self._data["last_tick"]
-        same_day = self._data["day"] == day
-        if not same_day:
-            self._roll(day, contiguous=last_tick == start.isoformat())
-        deltas: dict[str, float] = {}
-        for role, side in self.sides.items():
-            record = self._data["sides"][role]
-            reading = self._reading(side.energy_entity)
-            if reading is None:
-                continue
-            previous, record["reading"] = record["reading"], reading
-            if previous is None or reading < previous:
-                continue  # the first reading, or a meter reset
-            deltas[role] = reading - previous
-        offset = self._offset_w()
-        corrected: dict[str, float] = {}
-        if offset is not None and deltas:
-            # Over the time since the previous boundary (longer after a restart).
-            since = datetime.fromisoformat(last_tick) if same_day and last_tick else start
-            corrected = offset_corrected(deltas, offset * (end - since) / timedelta(hours=1000))
-        for role, delta in deltas.items():
-            record = self._data["sides"][role]
-            price = self._price_for(role, end)
-            estimate = corrected.get(role, delta)
-            record["kwh"] += delta
-            record["estimate_kwh"] += estimate
-            record["intervals"] += 1
-            if role in corrected:
-                record["corrected_intervals"] += 1
-            if price is None:
-                record["unpriced_kwh"] += delta
-            else:
-                record["amount"] += delta * price
-                record["estimate_amount"] += estimate * price
-        self._data["last_tick"] = end.isoformat()
-        self._store.async_delay_save(lambda: self._data, SAVE_DELAY)
+        self._advance_day(nem_date(end - INTERVAL).isoformat())
+        self._evaluate(now)
+        self._commit(end)
+        if (day := nem_date(end).isoformat()) != self._data["day"]:
+            self._roll(day)
+        self._after(now, tick=True)
         self._on_update()
 
-    def _roll(self, day: str, *, contiguous: bool) -> None:
-        """Start ``day``: the previous day's estimate goes into the history. Readings
-        carry over only when the previous interval was the day's last."""
+    def _after(self, now: datetime, *, tick: bool) -> None:
+        self._sample(now)
+        self._store.async_delay_save(lambda: self._data, SAVE_DELAY)
+        self._on_live(tick)
+
+    def _evaluate(self, now: datetime, roles: list[str] | None = None) -> None:
+        if self._data["since"] is None:
+            self._data["since"] = now.isoformat()
+        for role in self.sides if roles is None else roles:
+            self._evaluate_side(role, self.sides[role], now)
+
+    def _evaluate_side(self, role: str, side: Side, now: datetime) -> None:
+        record = self._data["sides"][role]
+        self._paused[role] = paused = {}
+        reading = self._reading(side.energy_entity)
+        if reading is None:
+            paused[side.energy_entity] = UNAVAILABLE
+        price = self._price(side.price_entity, now, paused)
+        if reading is None or price is None:
+            if record["reading"] is None and reading is not None:
+                record["reading"] = reading  # a baseline; energy after it waits for a price
+            return
+        previous, good_at = record["reading"], record["good_at"]
+        record.update(reading=reading, good_at=now.isoformat(), price=price)
+        if previous is None or reading < previous:
+            return  # the first reading, or a reset: the baseline moves, nothing is priced
+        delta = reading - previous
+        lifetime = self._data["lifetime"][role]
+        if good_at is None or now - datetime.fromisoformat(good_at) > GAP_LIMIT:
+            record["unpriced_kwh"] += delta
+            lifetime["unpriced_kwh"] += delta
+            return
+        amount = delta * price
+        record["kwh"] += delta
+        record["amount"] += amount
+        record["estimate_kwh"] += delta
+        record["estimate_amount"] += amount
+        lifetime["kwh"] += delta
+        lifetime["amount"] += amount
+        self._data["total"] += _sign(role) * amount
+        interval = self._data["interval"]
+        interval[role] = interval.get(role, 0.0) + delta
+
+    def _since(self, end: datetime) -> datetime:
+        """Where the open interval's correction starts: the last boundary, or (after a
+        gap longer than the limit) the boundary before ``end``."""
+        last = self._data["last_tick"]
+        if last is not None and end - (start := datetime.fromisoformat(last)) <= GAP_LIMIT:
+            return start
+        return interval_end(end - timedelta(microseconds=1))
+
+    def _adjustments(self, now: datetime) -> dict[str, tuple[float, float]]:
+        """The open interval's offset correction up to ``now``, per side: (kWh, amount)."""
+        offset = self._offset_w()
+        deltas = self._data["interval"]
+        if offset is None or not deltas or self._data["last_tick"] is None:
+            return {}
+        hours = max((now - self._since(now)) / timedelta(hours=1), 0.0)
+        corrected = offset_corrected(deltas, offset * hours / 1000)
+        result = {}
+        for role, value in corrected.items():
+            kwh = value - deltas[role]
+            price = self._data["sides"][role]["price"]
+            result[role] = (kwh, 0.0 if price is None else kwh * price)
+        return result
+
+    def _commit(self, end: datetime) -> None:
+        """Close the open interval at the boundary ``end``: count it, and commit its
+        offset correction. The first boundary only starts the count."""
+        last = self._data["last_tick"]
+        if last is not None and end <= datetime.fromisoformat(last):
+            return  # this boundary is done
+        if last is None:  # the first boundary: tracked only in part (as in 2.2.0)
+            self._data["interval"] = {}
+            self._data["last_tick"] = end.isoformat()
+            return
+        for role, (kwh, amount) in self._adjustments(end).items():
+            record = self._data["sides"][role]
+            record["estimate_kwh"] += kwh
+            record["estimate_amount"] += amount
+            record["corrected_intervals"] += 1
+            self._data["lifetime"][role]["kwh"] += kwh
+            self._data["lifetime"][role]["amount"] += amount
+            self._data["total"] += _sign(role) * amount
+        for role in self._data["interval"]:
+            self._data["sides"][role]["intervals"] += 1
+        self._data["interval"] = {}
+        self._data["last_tick"] = end.isoformat()
+
+    def _advance_day(self, day: str) -> None:
+        """Start ``day`` if it is a later one: an open interval of the previous day is
+        closed at its own end first."""
+        current = self._data["day"]
+        if current is not None and day <= current:
+            return
+        if current is not None and self._data["interval"] and self._data["last_tick"]:
+            self._commit(datetime.fromisoformat(self._data["last_tick"]) + INTERVAL)
+        self._roll(day)
+
+    def _roll(self, day: str) -> None:
+        """Start ``day``: the previous day's estimate goes into the history. The live
+        state carries over (a gap is judged by the time since each side's last good
+        moment)."""
         if self._data["day"] is not None:
             self.history[self._data["day"]] = {
-                role: {k: v for k, v in record.items() if k not in ("reading", "entity_id")}
+                role: {k: v for k, v in record.items() if k not in _LIVE}
                 for role, record in self._data["sides"].items()
             }
             for old in sorted(self.history)[:-HISTORY_DAYS]:
                 del self.history[old]
         self._data["day"] = day
         for role, side in self.sides.items():
-            reading = self._data["sides"][role]["reading"] if contiguous else None
-            self._data["sides"][role] = {**_empty_side(side.energy_entity), "reading": reading}
+            previous = self._data["sides"][role]
+            self._data["sides"][role] = {
+                **_empty_side(side.energy_entity),
+                **{k: previous[k] for k in ("reading", "good_at", "price")},
+            }
+
+    # --- results ------------------------------------------------------------------------
+
+    def total(self, now: datetime) -> float:
+        """The running total (AUD): import cost minus export credit, offset-corrected,
+        including the open interval's correction so far."""
+        return self._data["total"] + sum(
+            _sign(role) * amount for role, (_, amount) in self._adjustments(now).items()
+        )
+
+    def _sample(self, now: datetime) -> None:
+        self._samples.append((now, self.total(now)))
+        cutoff = now - RATE_WINDOW
+        while len(self._samples) > 1 and self._samples[1][0] <= cutoff:
+            self._samples.popleft()
+
+    def rate(self, now: datetime) -> float | None:
+        """The cost over the last 5 minutes as a rate (AUD/h; negative while earning),
+        or None while an input pauses or before a minute of samples."""
+        if self.paused or not self._samples:
+            return None
+        start, value = self._samples[0]
+        span = now - start
+        if span < RATE_MIN_SPAN:
+            return None
+        return (self.total(now) - value) / (span / timedelta(hours=1))
+
+    def live(self, now: datetime) -> dict[str, Any]:
+        """The live grid cost: the total, the rate and their context."""
+        lifetime = self._data["lifetime"]
+        imp = lifetime.get(ROLE_IMPORT, _empty_lifetime())
+        exp = lifetime.get(ROLE_EXPORT) if ROLE_EXPORT in self.sides else None
+        return {
+            "total": self.total(now),
+            "rate": self.rate(now),
+            "paused": dict(self.paused),
+            "since": self._data["since"],
+            "meter": self.meter_name,
+            "offset_w": self._offset_w(),
+            "import_kwh": round(imp["kwh"], 3),
+            "import_cost": round(imp["amount"], 4),
+            "export_kwh": None if exp is None else round(exp["kwh"], 3),
+            "export_credit": None if exp is None else round(exp["amount"], 4),
+            "unpriced_kwh": {
+                r: round(v["unpriced_kwh"], 3) for r, v in lifetime.items() if r in self.sides
+            },
+            "export_priced": None
+            if ROLE_EXPORT not in self.sides and self.export_unpriced is None
+            else ROLE_EXPORT in self.sides,
+            "inputs": {
+                role: {"energy": side.energy_entity, "price": side.price_entity}
+                for role, side in self.sides.items()
+            },
+        }
+
+    def _day_record(self, role: str, today: date, now: datetime) -> dict[str, Any] | None:
+        """A side's totals for ``today``: the current day's with the open interval's
+        correction so far, a finished day's from the history, else None."""
+        if self._data["day"] == today.isoformat():
+            record = dict(self._data["sides"][role])
+            kwh, amount = self._adjustments(now).get(role, (0.0, 0.0))
+            record["estimate_kwh"] += kwh
+            record["estimate_amount"] += amount
+            return record
+        saved = self.history.get(today.isoformat(), {}).get(role)
+        return None if saved is None else upgraded(saved)
 
     def summary(self, now: datetime) -> dict[str, Any]:
         """Today's estimate so far, per side."""
         today = nem_date(now)
-        current = self._data["day"] == today.isoformat()
         elapsed = int((now - nem_day_start(today)) / INTERVAL)
         result: dict[str, Any] = {
             "date": today.isoformat(),
@@ -349,7 +572,7 @@ class TodayTracker:
             "offset_w": self._offset_w(),
         }
         for role, side in self.sides.items():
-            record = self._data["sides"][role] if current else _empty_side()
+            record = self._day_record(role, today, now) or _empty_side()
             result[role] = {
                 "amount": round(record["estimate_amount"], 4),
                 "kwh": round(record["estimate_kwh"], 3),
@@ -363,6 +586,27 @@ class TodayTracker:
                 "channel": side.channel,
             }
         return result
+
+    def net_today(self, now: datetime) -> dict[str, Any]:
+        """Today's net grid cost (estimated): Today so far's cost minus its feed-in
+        credit, at full precision."""
+        today = nem_date(now)
+        amounts = {}
+        unpriced = 0.0
+        for role in self.sides:
+            record = self._day_record(role, today, now) or _empty_side()
+            amounts[role] = record["estimate_amount"]
+            unpriced += record["unpriced_kwh"]
+        return {
+            "date": today.isoformat(),
+            "net": amounts.get(ROLE_IMPORT, 0.0) - amounts.get(ROLE_EXPORT, 0.0),
+            "import_cost": round(amounts.get(ROLE_IMPORT, 0.0), 4),
+            "feed_in_credit": None
+            if ROLE_EXPORT not in amounts
+            else round(amounts[ROLE_EXPORT], 4),
+            "unpriced_kwh": round(unpriced, 3),
+            "last_reset": nem_day_start(today),
+        }
 
 
 def _versus(estimated: float, billed: float, suffix: str) -> dict[str, Any]:
@@ -411,5 +655,57 @@ def compare(
             "offset_corrected_intervals": estimate["corrected_intervals"],
             "complete": estimate["intervals"] >= INTERVALS_PER_DAY
             and math.isclose(estimate["unpriced_kwh"], 0.0),
+        }
+    return None
+
+
+def compare_net(
+    history: Mapping[str, Mapping[str, Any]],
+    *,
+    billed: Callable[[date], Mapping[str, Any] | None],
+    cost_sid: str | None,
+    import_sid: str | None,
+    compensation_sid: str | None,
+    export_sid: str | None,
+    before: date,
+) -> dict[str, Any] | None:
+    """The latest estimated day before ``before`` whose billed data has arrived, as a
+    net figure (cost minus feed-in credit) against Amber's billed net (cost minus
+    compensation on the meter's channels), with the same fields as ``compare``. The kWh
+    are net too (import minus export). ``feed_in_estimated`` says whether the estimate
+    had an export side; the billed net always includes the compensation."""
+    for day in sorted(history, reverse=True):
+        saved = history[day]
+        if ROLE_IMPORT not in saved or date.fromisoformat(day) >= before:
+            continue
+        record = billed(date.fromisoformat(day)) or {}
+        totals = record.get("totals") or {}
+        if record.get("status") != "imported" or cost_sid not in totals:
+            continue
+        sides = {role: upgraded(value) for role, value in saved.items()}
+        empty = upgraded(_empty_side())
+
+        def net(key: str, sides: dict[str, Any] = sides, empty: dict = empty) -> float:
+            return sides[ROLE_IMPORT][key] - sides.get(ROLE_EXPORT, empty)[key]
+
+        amount = totals[cost_sid] - totals.get(compensation_sid, 0.0)
+        kwh = None
+        if import_sid in totals:
+            kwh = totals[import_sid] - totals.get(export_sid, 0.0)
+        intervals = min(s["intervals"] for s in sides.values())
+        unpriced = sum(s["unpriced_kwh"] for s in sides.values())
+        return {
+            "date": day,
+            "billed": round(amount, 4),
+            "billed_kwh": None if kwh is None else round(kwh, 3),
+            **_versus(net("estimate_amount"), amount, "corrected"),
+            "estimated_corrected_kwh": round(net("estimate_kwh"), 3),
+            **_versus(net("amount"), amount, "raw"),
+            "estimated_raw_kwh": round(net("kwh"), 3),
+            "unpriced_kwh": round(unpriced, 3),
+            "intervals": intervals,
+            "offset_corrected_intervals": min(s["corrected_intervals"] for s in sides.values()),
+            "feed_in_estimated": ROLE_EXPORT in sides,
+            "complete": intervals >= INTERVALS_PER_DAY and math.isclose(unpriced, 0.0),
         }
     return None

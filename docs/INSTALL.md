@@ -532,8 +532,9 @@ calculation as [live grid cost](#live-grid-cost), so the two always agree.
   (`including_today_estimated_raw` is the same without the offset). It is shown once
   yesterday has been imported. `including_today_leaves_out` lists what the estimate can't
   see (for example the controlled load).
-- **Gaps** (2.3): while the meter's sensor or the price is unavailable, or the price hasn't
-  been reported for 15 minutes, nothing is priced; the energy since is priced at the first
+- **Gaps** (2.3): while the meter's sensor or the price is unavailable, or a price found from
+  Amber Express or Amber Electric hasn't been reported for 15 minutes, nothing is priced
+  (a price sensor you chose yourself is never judged stale, from 2.3.0b2); the energy since is priced at the first
   price afterwards when the gap was at most 15 minutes (a restart of Home Assistant
   included), and otherwise counted in `unpriced_kwh`. A meter reset is ignored.
 
@@ -544,8 +545,8 @@ you now:
 
 - **Grid cost rate** (AUD/h): the cost of the last 5 minutes as a rate per hour; negative
   while you earn. Unavailable while the meter or a price is unavailable or stale.
-- **Grid energy cost** (AUD): a running total of import cost minus export credit. Home
-  Assistant keeps 5-minute and hourly statistics of it, so a statistics graph (or another
+- **Grid energy cost** (AUD): a running total of import cost minus export credit, written
+  once a minute (from 2.3.0b2). Home Assistant keeps 5-minute and hourly statistics of it, so a statistics graph (or another
   dashboard) can show the grid cost per 5 minutes or per hour.
 - **Today's net grid cost (estimated)** (AUD): today's cost minus today's feed-in credit,
   with yesterday's figure compared with the bill (`yesterday_estimate_vs_billed`).

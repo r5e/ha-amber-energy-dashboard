@@ -748,7 +748,8 @@ Each milestone ends with a written report and the maintainer's sign-off before t
     monetary sensors never read −0.00; the bill card's money format.
 
 23. **2.2.0:** Today so far applies the calibration offset; the release.
-24. **2.3.0b1:** live grid cost (section 24), one engine with Today so far.
+24. **2.3.0b1:** live grid cost (section 24), one engine with Today so far. After review,
+    **2.3.0b2:** staleness for detected prices only; the live sensors write once a minute.
 
 ### Roadmap: 2.3
 
@@ -1404,7 +1405,7 @@ cause).
 
 # Version 2.3
 
-## 24. Live grid cost (Milestone 24, 2.3.0b1)
+## 24. Live grid cost (Milestone 24, 2.3.0b1; 2.3.0b2 after review)
 
 What the grid is costing right now and over any recent window, with export credits
 subtracted, from the site's grid meter and the live prices. A dashboard chart (a separate
@@ -1422,7 +1423,8 @@ gets no live cost (decision for the planning chat, M24 report).
 - Export: each increase of the export counter × the feed-in price at that moment = credit.
   The live price sensors (Amber Express, Amber Electric, and a configured sensor by
   assumption) give the feed-in price positive when paid, so a negative feed-in price makes
-  the export a cost through the same sum. There is no sign option for a configured sensor.
+  the export a cost through the same sum. There is no sign option for a configured sensor
+  (a user-chosen sensor must give it positive when paid).
 - Moment by moment, never netted: a change of a counter or a price evaluates that side
   (its counter and its price); the 60-second tick (`hh:mm:59`) and the 5-minute boundary
   (`hh:m0:00`/`hh:m5:00` UTC) evaluate both.
@@ -1439,10 +1441,14 @@ correction starts at the current interval's boundary. Unknown offset: as measure
 
 **Failing safe:**
 - A side pauses while its counter is unavailable (or not a number, or not energy) or its
-  price is unavailable or **stale**: not reported (`State.last_reported`) for more than
-  15 minutes (`PRICE_STALE`). Its last accepted reading is kept. Counters are not judged
-  stale (an export counter is legitimately flat all night); only unavailability and
-  downtime count as a counter gap.
+  price is unavailable (or not a number). A price **detected** from Amber Express or Amber
+  Electric also pauses when **stale**: not reported (`State.last_reported`) for more than
+  15 minutes (`PRICE_STALE`; both report every minute or so). A price sensor the user
+  chose in Sources (origin `configured`, `Side.stale_check` false) is never judged stale,
+  because it may legitimately stay unreported (a constant template price): 2.3.0b2, after
+  the M24 review. Its last accepted reading is kept. Counters are not judged stale (an
+  export counter is legitimately flat all night); only unavailability and downtime count
+  as a counter gap.
 - Each side records its last good moment (`good_at`). Energy that arrives within 15 minutes
   of it (`GAP_LIMIT`, a restart included) is priced at the first price afterwards; after a
   longer gap it is added to `unpriced_kwh` (day and lifetime) and to nothing else.
@@ -1457,8 +1463,12 @@ per side `good_at` and `price`. A state saved by 2.2 takes its last boundary as 
 `good_at`.
 
 **Entities** (`sensor.LiveCostSensor`, on the site's device, following the dispatcher
-signal `amber_energy_dashboard_live_<site key>` sent after every change, so a tracker
-rebuilt for a price found later keeps the same entities):
+signal `amber_energy_dashboard_live_<site key>` sent after every evaluation, with a flag
+for the minute tick, so a tracker rebuilt for a price found later keeps the same
+entities). **All three write their state only on the minute tick (`hh:mm:59`) and when
+their availability changes** (2.3.0b2, after the M24 review: recorder load), never on a
+counter change; the tracker's totals are updated on every change regardless. The
+5-minute boundary tick doesn't write (the `hh:mm:59` tick has just done so).
 
 | Name | Unique ID | Entity ID (first site) | Unit | Class |
 |---|---|---|---|---|
@@ -1470,12 +1480,15 @@ rebuilt for a price found later keeps the same entities):
   `amber_energy_dashboard` (as Today so far's), fixed when created.
 - **Rate:** grid meters have no power sensor, so the change of the total over the last 5
   minutes (samples after every evaluation) per hour; unknown before a minute of samples;
-  unavailable while any side pauses; written on the timer ticks and when its availability
-  changes (not on every counter change).
+  unavailable while any side pauses.
 - **Total:** the committed total plus the open interval's provisional correction, at full
   precision (rounded to 6 decimals; no "-0.00" snapping, which would distort the
-  statistics). Written after every change, so Home Assistant's 5-minute statistics put each
-  change in the period it happened in. Restored from the Store.
+  statistics). Written at `hh:mm:59`, so the state Home Assistant's 5-minute statistics
+  read at each boundary includes all of the period's cost but the last second's (a change
+  in `hh:m4:59`–`hh:m5:00` falls in the next period; the sum is unaffected). For a meter
+  whose import and export each update every 5 s this is 1,440 state rows a day per sensor
+  instead of 34,560 (17,280 with one counter changing; measured, M24 addendum).
+  Attributes (such as `paused`) are as of the last write. Restored from the Store.
 - **Today's net:** import estimate minus export estimate for the NEM day (a finished day
   from the history). `yesterday_estimate_vs_billed` (`today.compare_net`): the latest
   history day before today that is imported, against Amber's billed net (the import

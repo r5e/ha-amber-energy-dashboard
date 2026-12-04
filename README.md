@@ -335,10 +335,17 @@ same hour; each is priced as it happens, never netted. When the feed-in price is
 applied as in Today so far. A 60-second tick keeps the offset correction and the rate
 moving when the counters are still.
 
+**Once a minute.** The totals are updated at every meter reading, but the three sensors
+write their state once a minute (at `hh:mm:59`, so each 5-minute statistic holds its own
+period's cost) and when they become available or unavailable (from 2.3.0b2). That keeps
+the recorder small: 1,440 rows a day per sensor, even for a meter reporting every few
+seconds.
+
 **Failing safe.** Nothing is ever assumed to be zero:
-- while a counter or a needed price is unavailable, or a price hasn't been reported for 15
-  minutes (stale), the rate is unavailable and the total pauses (attribute `paused` names
-  the input);
+- while a counter or a needed price is unavailable (or not a number), or a price found
+  from Amber Express or Amber Electric hasn't been reported for 15 minutes (stale), the
+  rate is unavailable and the total pauses (attribute `paused` names the input). A price
+  sensor you chose yourself in Sources is never judged stale (from 2.3.0b2);
 - energy that arrives after a gap of up to 15 minutes (including a Home Assistant
   restart) is priced at the first price afterwards; after a longer gap it is not priced,
   and is counted in `unpriced_kwh` instead;

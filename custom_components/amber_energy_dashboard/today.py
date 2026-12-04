@@ -9,14 +9,15 @@ accepted reading is priced at that side's live price at that moment: the import 
 general price (a cost), the export at the feed-in price (a credit: both Amber Express and
 Amber Electric give the feed-in price positive when you are paid, so a negative feed-in
 price makes exporting cost money). The running total (import cost minus export credit)
-is current at all times, so Home Assistant's 5-minute statistics put each change in the
-right bucket.
+is current at all times; the statistics sensors write it on the minute tick (2.3.0b2), so
+Home Assistant's 5-minute statistics put each minute's cost in the right bucket.
 
 **Failing safe:**
 
 - A side pauses while its counter is unavailable (or not a number, or not energy) or its
-  price is unavailable or **stale** (not reported for 15 minutes). Its last accepted
-  reading is kept; nothing is assumed.
+  price is unavailable or **stale** (not reported for 15 minutes; detected Amber Express
+  and Amber Electric prices only, 2.3.0b2: a price sensor the user chose may legitimately
+  stay unreported). Its last accepted reading is kept; nothing is assumed.
 - When it resumes within 15 minutes of its last good moment (including a restart of
   Home Assistant), the energy since is priced at the first price afterwards. After a
   longer gap the energy is not priced: it is counted as ``unpriced_kwh``.
@@ -65,8 +66,8 @@ GAP_LIMIT: Final = timedelta(minutes=15)
 """Energy after a pause up to this long is priced at the first price afterwards; after a
 longer one it is not priced."""
 PRICE_STALE: Final = timedelta(minutes=15)
-"""A price not reported for longer than this is stale (Amber Express and Amber Electric
-report every minute or so)."""
+"""A detected price not reported for longer than this is stale (Amber Express and Amber
+Electric report every minute or so)."""
 RATE_WINDOW: Final = timedelta(minutes=5)
 RATE_MIN_SPAN: Final = timedelta(minutes=1)
 UNAVAILABLE: Final = "unavailable"
@@ -105,6 +106,10 @@ class Side:
     price_entity: str
     channel: str
     """The Amber channel it is billed on (its identifier), for the comparison."""
+    stale_check: bool = True
+    """Pause when the price hasn't been reported for ``PRICE_STALE``: for a price detected
+    from Amber Express or Amber Electric (which report every minute or so). A price
+    sensor the user chose pauses only when unavailable or not a number."""
 
 
 _TOTALS: Final = (
@@ -203,7 +208,7 @@ class TodayTracker:
     ) -> None:
         """Create the tracker (call async_start to begin). ``offset_w`` gives the grid
         meter's current calibration offset (W), or None. ``on_update`` runs after each
-        5-minute boundary, ``on_live`` after every change (with True for a timer tick).
+        5-minute boundary, ``on_live`` after every change (with True for the minute tick).
         ``export_unpriced`` is the meter's export sensor when it has no feed-in price."""
         self.hass = hass
         self._offset_w = offset_w
@@ -331,16 +336,17 @@ class TodayTracker:
         except ValueError, HomeAssistantError:
             return None
 
-    def _price(self, entity_id: str, now: datetime, paused: dict[str, str]) -> float | None:
-        """The live price in $/kWh, or None (recorded in ``paused``) when it is
-        unavailable or stale."""
+    def _price(self, side: Side, now: datetime, paused: dict[str, str]) -> float | None:
+        """The side's live price in $/kWh, or None (recorded in ``paused``) when it is
+        unavailable or (a detected price only) stale."""
+        entity_id = side.price_entity
         state = self.hass.states.get(entity_id)
         value = price_from_state(state)
         if value is None:
             paused[entity_id] = UNAVAILABLE
             return None
         assert state is not None  # price_from_state gives None without a state
-        if now - state.last_reported > PRICE_STALE:
+        if side.stale_check and now - state.last_reported > PRICE_STALE:
             paused[entity_id] = STALE
             return None
         return value
@@ -373,7 +379,7 @@ class TodayTracker:
         self._commit(end)
         if (day := nem_date(end).isoformat()) != self._data["day"]:
             self._roll(day)
-        self._after(now, tick=True)
+        self._after(now, tick=False)  # the sensors wrote at hh:mm:59 already
         self._on_update()
 
     def _after(self, now: datetime, *, tick: bool) -> None:
@@ -393,7 +399,7 @@ class TodayTracker:
         reading = self._reading(side.energy_entity)
         if reading is None:
             paused[side.energy_entity] = UNAVAILABLE
-        price = self._price(side.price_entity, now, paused)
+        price = self._price(side, now, paused)
         if reading is None or price is None:
             if record["reading"] is None and reading is not None:
                 record["reading"] = reading  # a baseline; energy after it waits for a price

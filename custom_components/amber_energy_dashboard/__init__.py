@@ -151,6 +151,7 @@ from .solar import flows_missing, site_flows
 from .sources import (
     AMBER_ELECTRIC,
     AMBER_EXPRESS,
+    CONFIGURED,
     PRICE_KEYS,
     SOURCE_KEYS,
     resolve as resolve_sources,
@@ -768,6 +769,7 @@ def _today_tracker(
             data[CONF_IMPORT_SENSOR],
             prices[CHANNEL_GENERAL].entity_id,
             data[CONF_IMPORT_CHANNEL],
+            stale_check=prices[CHANNEL_GENERAL].origin != CONFIGURED,
         )
     ]
     if data.get(CONF_EXPORT_SENSOR) and CHANNEL_FEED_IN in prices:
@@ -777,6 +779,7 @@ def _today_tracker(
                 data[CONF_EXPORT_SENSOR],
                 prices[CHANNEL_FEED_IN].entity_id,
                 data[CONF_EXPORT_CHANNEL],
+                stale_check=prices[CHANNEL_FEED_IN].origin != CONFIGURED,
             )
         )
     signal = live_signal(manager.site_key)

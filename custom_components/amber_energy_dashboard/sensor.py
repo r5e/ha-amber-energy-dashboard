@@ -295,9 +295,6 @@ class LiveSensorDescription(SensorEntityDescription):
     """The entity ID after the site's prefix: part of the dashboard contract."""
     value_fn: Callable[[TodayTracker, datetime], float | None]
     attrs_fn: Callable[[TodayTracker, AmberManager, datetime], dict[str, Any]]
-    every_change: bool = True
-    """Write the state after every change, else only on the timer ticks (and when the
-    availability changes)."""
 
 
 def _rate(tracker: TodayTracker, now: datetime) -> float | None:
@@ -336,7 +333,6 @@ LIVE_SENSORS = (
         suggested_display_precision=2,
         value_fn=_rate,
         attrs_fn=_rate_attrs,
-        every_change=False,
     ),
     LiveSensorDescription(
         key="grid_energy_cost",
@@ -738,11 +734,11 @@ class LiveCostSensor(SensorEntity):
 
     @callback
     def _live(self, tick: bool) -> None:
-        if (
-            self.entity_description.every_change
-            or tick
-            or self.available != self._written_available
-        ):
+        """Write the state on the minute tick (hh:mm:59) and when the availability
+        changes, not on every counter change (2.3.0b2: recorder load). The tracker's
+        totals are current at every change; a minute's cost stays in its 5-minute bucket
+        because the tick runs before the minute ends."""
+        if tick or self.available != self._written_available:
             self._written_available = self.available
             self.async_write_ha_state()
 

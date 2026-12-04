@@ -8,10 +8,12 @@ from unittest.mock import patch
 
 from freezegun.api import FrozenDateTimeFactory
 from homeassistant.components.recorder import get_instance
+from homeassistant.components.recorder.history import state_changes_during_period
 from homeassistant.components.recorder.statistics import statistics_during_period
 from homeassistant.const import CONF_API_KEY
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
+from homeassistant.util import dt as dt_util
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 from pytest_homeassistant_custom_component.components.recorder.common import (
@@ -120,6 +122,15 @@ async def _at(hass: HomeAssistant, freezer: FrozenDateTimeFactory, at: datetime)
     await hass.async_block_till_done()
 
 
+async def _written(hass: HomeAssistant, entry: Any) -> None:
+    """Every site's minute tick now: the live sensors write their states (2.3.0b2: on
+    the tick and on availability changes only)."""
+    for site in entry.runtime_data.sites.values():
+        if site.manager.today is not None:
+            site.manager.today.async_update(dt_util.utcnow(), tick=True)
+    await hass.async_block_till_done()
+
+
 # --- the cost model ------------------------------------------------------------------------
 
 
@@ -144,7 +155,7 @@ async def test_each_change_is_priced_at_its_moment(
     _energy(hass, IMPORT, 100.5)
     assert tracker.total(NOW + 3 * MINUTE) == pytest.approx(0.15)
     await _tick(hass, freezer, tracker, NOW + FIVE)
-    assert live[-1] is True
+    assert live[-1] is False  # the boundary: the sensors wrote at hh:mm:59 already
 
     # Interval 2, both: the new prices arrive just after the boundary.
     await _at(hass, freezer, NOW + FIVE + SECOND)
@@ -298,11 +309,11 @@ async def test_sources_units_and_feed_in_sign(
     assert origin == source
     await _at(hass, freezer, NOW + MINUTE)
     _energy(hass, IMPORT, 101.0)
-    await hass.async_block_till_done()
+    await _written(hass, entry)
     assert float(hass.states.get(TOTAL).state) == pytest.approx(0.30)
     await _at(hass, freezer, NOW + 2 * MINUTE)
     _energy(hass, EXPORT, 51.0)
-    await hass.async_block_till_done()
+    await _written(hass, entry)
     assert float(hass.states.get(TOTAL).state) == pytest.approx(0.25)
     assert float(hass.states.get(NET).state) == pytest.approx(0.25)
 
@@ -324,7 +335,7 @@ async def test_export_without_a_feed_in_price(
     await _at(hass, freezer, NOW + MINUTE)
     _energy(hass, IMPORT, 101.0)
     _energy(hass, EXPORT, 52.0)
-    await hass.async_block_till_done()
+    await _written(hass, entry)
     total = hass.states.get(TOTAL)
     assert float(total.state) == pytest.approx(0.30)
     assert total.attributes["export_priced"] is False
@@ -454,6 +465,56 @@ async def test_a_stale_price_pauses(hass: HomeAssistant, freezer: FrozenDateTime
     assert tracker.paused == {}
     assert tracker.total(NOW + 20 * MINUTE) == pytest.approx(0.30)
     tracker.async_stop()
+
+
+@pytest.mark.parametrize("source", ["amber_express", "configured"])
+async def test_staleness_only_for_detected_prices(
+    hass: HomeAssistant,
+    aioclient_mock: AiohttpClientMocker,
+    clock: Clock,
+    hass_storage: dict,
+    freezer: FrozenDateTimeFactory,
+    source: str,
+) -> None:
+    """2.3.0b2: the 15-minute staleness rule applies to a price detected from Amber
+    Express or Amber Electric only. A price sensor the user chose in Sources pauses only
+    while it is unavailable or not a number, however long it goes unreported."""
+    freezer.move_to(NOW)
+    options: dict[str, Any] = {}
+    general = GENERAL
+    if source == "amber_express":
+        _amber_express(hass, feed_in=False)
+    else:
+        general = "sensor.my_general_price"
+        options = {"live_price_general": general, "live_price_feed_in": None}
+    _price(hass, general, 0.30)
+    entry = await _entry(hass, aioclient_mock, hass_storage, options=options)
+    tracker = entry.runtime_data.manager.today
+    assert tracker.sides["import"].price_entity == general
+    assert tracker.sides["import"].stale_check is (source == "amber_express")
+
+    # 20 minutes unreported (the minute ticks run meanwhile), then a reading.
+    await _at(hass, freezer, NOW + 19 * MINUTE + 59 * SECOND)
+    await _written(hass, entry)
+    await _at(hass, freezer, NOW + 20 * MINUTE)
+    _energy(hass, IMPORT, 101.0)
+    await _written(hass, entry)
+    if source == "amber_express":
+        assert tracker.paused == {general: "stale"}
+        assert hass.states.get(RATE).state == "unavailable"
+        assert float(hass.states.get(TOTAL).state) == 0.0
+    else:
+        assert tracker.paused == {}
+        assert hass.states.get(RATE).state != "unavailable"
+        assert float(hass.states.get(TOTAL).state) == pytest.approx(0.30)
+
+    # Unavailable, then not a number: both pause either kind.
+    for bad in ("unavailable", "n/a"):
+        await _at(hass, freezer, NOW + 21 * MINUTE)
+        _price(hass, general, bad)
+        await _written(hass, entry)
+        assert tracker.paused == {general: "unavailable"}, bad
+        assert hass.states.get(RATE).state == "unavailable"
 
 
 async def test_a_counter_reset_is_ignored(
@@ -670,7 +731,7 @@ async def test_net_sensor_compares_yesterday(
     }
     await _at(hass, freezer, NOW + MINUTE)
     _energy(hass, IMPORT, 100.1)
-    await hass.async_block_till_done()
+    await _written(hass, entry)
     versus = hass.states.get(NET).attributes["yesterday_estimate_vs_billed"]
     assert (versus["billed"], versus["estimated_corrected"]) == (1.5, 1.65)
     snapshot = manager.today_snapshot()
@@ -723,16 +784,25 @@ async def test_live_entities(
     await _at(hass, freezer, NOW + 2 * MINUTE)
     _energy(hass, IMPORT, 100.1)
     await hass.async_block_till_done()
-    assert float(hass.states.get(TOTAL).state) == pytest.approx(0.03)
-    assert hass.states.get(RATE).state == "unknown"  # written on the ticks
+    # Written on the minute tick, not on every change (2.3.0b2: recorder load); the
+    # tracker's total is current at once.
+    assert float(hass.states.get(TOTAL).state) == 0.0
+    assert float(hass.states.get(NET).state) == 0.0
+    assert hass.states.get(RATE).state == "unknown"
+    assert tracker.total(NOW + 2 * MINUTE) == pytest.approx(0.03)
     tracker.async_update(NOW + 2 * MINUTE, tick=True)
     await hass.async_block_till_done()
+    assert float(hass.states.get(TOTAL).state) == pytest.approx(0.03)
+    assert float(hass.states.get(NET).state) == pytest.approx(0.03)
     assert float(hass.states.get(RATE).state) == pytest.approx(0.9)
 
     await _at(hass, freezer, NOW + 3 * MINUTE)
     _price(hass, GENERAL, "unavailable")
     await hass.async_block_till_done()
     assert hass.states.get(RATE).state == "unavailable"  # at once
+    assert hass.states.get(TOTAL).attributes["paused"] == {}  # until the minute tick
+    tracker.async_update(NOW + 3 * MINUTE, tick=True)
+    await hass.async_block_till_done()
     assert hass.states.get(TOTAL).attributes["paused"] == {GENERAL: "unavailable"}
     assert float(hass.states.get(TOTAL).state) == pytest.approx(0.03)  # kept
 
@@ -792,7 +862,7 @@ async def test_live_entities_added_when_a_price_is_found(
     assert hass.states.get(TOTAL) is not None
     await _at(hass, freezer, NOW + MINUTE)
     _energy(hass, IMPORT, 101.0)
-    await hass.async_block_till_done()
+    await _written(hass, entry)
     assert float(hass.states.get(TOTAL).state) == pytest.approx(0.30)
 
     _register(hass, "amber_express", f"{SITE_ID}_feed_in_price", FEED_IN)
@@ -804,7 +874,7 @@ async def test_live_entities_added_when_a_price_is_found(
     assert len([s for s in hass.states.async_entity_ids("sensor") if s == TOTAL]) == 1
     await _at(hass, freezer, NOW + 2 * MINUTE)
     _energy(hass, EXPORT, 51.0)
-    await hass.async_block_till_done()
+    await _written(hass, entry)
     assert float(hass.states.get(TOTAL).state) == pytest.approx(0.25)
 
 
@@ -858,7 +928,7 @@ async def test_a_second_sites_entity_ids(
     assert hass.states.get("sensor.beach_house_today_net_grid_cost_estimated") is not None
     await _at(hass, freezer, NOW + MINUTE)
     _energy(hass, "sensor.beach_import", 11.0)
-    await hass.async_block_till_done()
+    await _written(hass, entry)
     assert float(hass.states.get(beach).state) == pytest.approx(0.20)
     assert float(hass.states.get(TOTAL).state) == 0.0
 
@@ -881,7 +951,7 @@ async def test_restored_after_a_restart(
     entry = await _entry(hass, aioclient_mock, hass_storage)
     await _at(hass, freezer, NOW + MINUTE)
     _energy(hass, IMPORT, 101.0)
-    await hass.async_block_till_done()
+    await _written(hass, entry)
     assert float(hass.states.get(TOTAL).state) == pytest.approx(0.30)
     since = hass.states.get(TOTAL).attributes["since"]
 
@@ -931,36 +1001,72 @@ async def test_five_minute_statistics_follow_the_changes(
     hass_storage: dict,
     freezer: FrozenDateTimeFactory,
 ) -> None:
-    """Home Assistant builds the 5-minute statistics from the state in each period: the
-    total changes when the energy is used (not at the next boundary), so each bucket
-    holds that period's cost, even for a change seconds before a boundary; the buckets
-    add up to the total's change."""
+    """Home Assistant builds the 5-minute statistics from the state in each period. The
+    states are written on the minute tick (hh:mm:59) only (2.3.0b2: recorder load), so a
+    counter updating every 5 s gives one state row a minute instead of twelve; each
+    bucket still holds exactly that period's cost (the tick writes before the minute
+    ends, so a change 2 s before a boundary stays in its period), with prices
+    changing just after the boundaries, and the buckets add up to the total's change."""
     freezer.move_to(NOW - 4 * MINUTE)
     _amber_express(hass)
     entry = await _entry(hass, aioclient_mock, hass_storage)
     tracker = entry.runtime_data.manager.today
-    steps = [
-        (NOW - 3 * MINUTE, IMPORT, 100.0),
-        (NOW + 90 * SECOND, IMPORT, 100.2),  # +0.06
-        (NOW + 4 * MINUTE + 50 * SECOND, IMPORT, 100.3),  # +0.03, 10 s before the boundary
-        (NOW + 6 * MINUTE, EXPORT, 50.5),  # -0.025 (feed-in 0.05)
-        (NOW + 9 * MINUTE + 58 * SECOND, IMPORT, 100.6),  # +0.12 (general 0.40)
-    ]
-    for at, entity_id, value in steps:
+    prices = {  # just after a boundary: the new prices
+        NOW + FIVE + 2 * SECOND: {GENERAL: 0.40},
+        NOW + 2 * FIVE + 2 * SECOND: {GENERAL: 0.20, FEED_IN: -0.02},
+    }
+    price = {GENERAL: 0.30, FEED_IN: 0.05}
+    counter = {IMPORT: 100.0, EXPORT: 50.0}
+    hand: dict[datetime, float] = {}
+    changes = 0
+    at = NOW - 3 * MINUTE
+    while at < NOW + 3 * FIVE:
         await _at(hass, freezer, at)
-        if at == NOW + 6 * MINUTE:
-            _price(hass, GENERAL, 0.40)
-        _energy(hass, entity_id, value)
-        await hass.async_block_till_done()
-        if at == NOW - 3 * MINUTE:
-            await _tick(hass, freezer, tracker, at)  # a tick before the first period
-    await _at(hass, freezer, NOW + 10 * MINUTE + 30 * SECOND)
-    _price(hass, GENERAL, 0.40)
+        if at.second == 0 and at.minute % 5 == 0:
+            await _tick(hass, freezer, tracker, at)
+        for entity_id, value in prices.get(at, {}).items():
+            _price(hass, entity_id, value)
+            price[entity_id] = value
+        if at.second % 5 == 3:  # every 5 s; the last 2 s before each boundary
+            step = {IMPORT: 0.01} if at < NOW + FIVE else {IMPORT: 0.01, EXPORT: 0.004}
+            for entity_id, kwh in step.items():
+                counter[entity_id] = round(counter[entity_id] + kwh, 6)
+                _energy(hass, entity_id, counter[entity_id])
+                cost = kwh * (price[GENERAL] if entity_id == IMPORT else -price[FEED_IN])
+                bucket = at - timedelta(minutes=at.minute % 5, seconds=at.second)
+                hand[bucket] = hand.get(bucket, 0.0) + cost
+            changes += 1
+            await hass.async_block_till_done()
+        if at.second == 59:
+            tracker.async_update(at, tick=True)
+            await hass.async_block_till_done()
+        at += SECOND
+    assert tracker.total(at) == pytest.approx(sum(hand.values()))
+    await _at(hass, freezer, NOW + 3 * FIVE + 30 * SECOND)
     await async_wait_recording_done(hass)
-    for period in (NOW - FIVE, NOW, NOW + FIVE):
+    for period in (NOW - FIVE, NOW, NOW + FIVE, NOW + 2 * FIVE):
         do_adhoc_statistics(hass, start=period, period="5minute")
         await async_wait_recording_done(hass)
-    changes = await _five_minute_changes(hass, TOTAL, NOW - FIVE, NOW + 2 * FIVE)
-    assert changes[NOW] == pytest.approx(0.09)
-    assert changes[NOW + FIVE] == pytest.approx(0.095)
-    assert sum(changes.values()) == pytest.approx(float(hass.states.get(TOTAL).state))
+    buckets = await _five_minute_changes(hass, TOTAL, NOW - FIVE, NOW + 3 * FIVE)
+    assert set(buckets) == set(hand)
+    for start, cost in hand.items():
+        assert buckets[start] == pytest.approx(cost, abs=1e-9), start
+    assert sum(buckets.values()) == pytest.approx(float(hass.states.get(TOTAL).state))
+
+    # One state row a minute: 18 minutes, 216 counter changes.
+    assert changes == 18 * 12
+    for entity_id in (TOTAL, NET):
+        rows = await _state_rows(hass, entity_id, NOW - 3 * MINUTE, at)
+        assert len(rows) == 18, entity_id
+        assert all(row.last_updated.second == 59 for row in rows)
+
+
+async def _state_rows(
+    hass: HomeAssistant, entity_id: str, start: datetime, end: datetime
+) -> list[Any]:
+    """The entity's states recorded in (start, end): the one in effect at start is left out
+    (it is returned with last_updated = start)."""
+    states = await get_instance(hass).async_add_executor_job(
+        state_changes_during_period, hass, start, end, entity_id
+    )
+    return [state for state in states.get(entity_id, []) if state.last_updated > start]

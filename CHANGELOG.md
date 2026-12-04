@@ -6,6 +6,42 @@ All notable changes to this project are recorded here. The format follows
 the [PEP 440](https://peps.python.org/pep-0440/) way (for example `2.2.0b2`), because Home
 Assistant and HACS compare versions that way.
 
+## [2.3.0b1] - Unreleased
+
+The first beta of 2.3. Requires Home Assistant 2026.9 or later. Updating from 2.2.0 needs
+no migration.
+
+### Added
+
+- **Live grid cost:** what the grid is costing you now and over any recent window, with
+  export credits subtracted, from the site's grid meter and the live prices (the site's
+  Today so far grid meter and its general price; the feed-in price for export credits).
+  Three sensors on the site's device: **Grid cost rate** (AUD/h, the last 5 minutes as a
+  rate, negative while earning), **Grid energy cost** (AUD, a running total with 5-minute
+  and hourly statistics for dashboards) and **Today's net grid cost (estimated)** (AUD,
+  today's cost minus feed-in credit, with yesterday's figure compared with the billed net
+  in `yesterday_estimate_vs_billed`). Entity IDs for the first site:
+  `sensor.amber_energy_dashboard_grid_cost_rate`,
+  `sensor.amber_energy_dashboard_grid_energy_cost` and
+  `sensor.amber_energy_dashboard_today_net_grid_cost_estimated`; a further site's start
+  with its name. Each counter increase is priced at the price of that moment; a negative
+  feed-in price makes exporting a cost. Daily supply, the subscription, network export
+  charges and the export allowance are left out (the bill estimate has them).
+
+### Changed
+
+- **Today so far** is computed by the same engine as live grid cost, so the two always
+  agree. Each meter reading is priced at the live price of that moment rather than the
+  price at the end of its 5-minute interval (the same figure when prices change only at
+  the start of each interval). The calibration offset is applied as before.
+- **Gaps:** while the meter's sensor or a price is unavailable, or a price hasn't been
+  reported for 15 minutes, nothing is priced. The energy since is priced at the first
+  price afterwards when the gap was at most 15 minutes (a restart of Home Assistant
+  included; 2.2 priced any same-day downtime and dropped downtime across midnight), and is
+  otherwise counted in `unpriced_kwh`, which no longer counts in the day's energy. Energy
+  used while a price was unavailable is now priced when the price returns (2.2 counted it
+  as unpriced at once).
+
 ## [2.2.0] - 2026-10-25
 
 Everything since 2.1.1 (betas b1 to b4 and release candidate rc1 merged). **Take a Home
@@ -516,6 +552,7 @@ Assistant custom integration, installed through HACS. Version 2 needs Home Assis
 The v1 YAML kit: a daily automation and a backfill script that wrote daily totals through
 the Import Statistics integration. See `legacy/v1/README.md`.
 
+[2.3.0b1]: https://github.com/r5e/ha-amber-energy-dashboard/releases/tag/v2.3.0b1
 [2.2.0]: https://github.com/r5e/ha-amber-energy-dashboard/releases/tag/v2.2.0
 [2.1.1]: https://github.com/r5e/ha-amber-energy-dashboard/releases/tag/v2.1.1
 [2.1.0]: https://github.com/r5e/ha-amber-energy-dashboard/releases/tag/v2.1.0

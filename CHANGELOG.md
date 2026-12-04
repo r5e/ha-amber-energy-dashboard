@@ -6,7 +6,28 @@ All notable changes to this project are recorded here. The format follows
 the [PEP 440](https://peps.python.org/pep-0440/) way (for example `2.2.0b2`), because Home
 Assistant and HACS compare versions that way.
 
-## [2.3.0b1] - Unreleased
+## [2.3.0b2] - Unreleased
+
+The second beta of 2.3: two changes to live grid cost after review. Updating from 2.3.0b1
+or 2.2.0 needs no migration.
+
+### Changed
+
+- **A price sensor you chose yourself** in Sources is no longer judged stale: live grid
+  cost and Today so far pause on it only while it is unavailable or not a number, however
+  long it goes without reporting (a constant template price, for example). Prices found
+  from Amber Express or Amber Electric still pause when not reported for 15 minutes.
+- **Grid energy cost** and **Today's net grid cost (estimated)** now write their state
+  once a minute (just before the minute ends) and when they become available or
+  unavailable, instead of on every meter reading, which cuts the recorder's rows for a
+  meter whose import and export both report every 5 s from 34,560 to 1,440 a day per
+  sensor. The running totals are
+  still updated at every reading, and each 5-minute statistic still holds its own period's
+  cost (a reading in the last second of a period counts in the next). Attributes such as
+  `paused` update with the state. **Grid cost rate** no longer writes at the 5-minute
+  boundary as well as the minute.
+
+## [2.3.0b1] - 2026-12-04
 
 The first beta of 2.3. Requires Home Assistant 2026.9 or later. Updating from 2.2.0 needs
 no migration.
@@ -552,6 +573,7 @@ Assistant custom integration, installed through HACS. Version 2 needs Home Assis
 The v1 YAML kit: a daily automation and a backfill script that wrote daily totals through
 the Import Statistics integration. See `legacy/v1/README.md`.
 
+[2.3.0b2]: https://github.com/r5e/ha-amber-energy-dashboard/releases/tag/v2.3.0b2
 [2.3.0b1]: https://github.com/r5e/ha-amber-energy-dashboard/releases/tag/v2.3.0b1
 [2.2.0]: https://github.com/r5e/ha-amber-energy-dashboard/releases/tag/v2.2.0
 [2.1.1]: https://github.com/r5e/ha-amber-energy-dashboard/releases/tag/v2.1.1

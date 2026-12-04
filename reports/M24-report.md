@@ -237,3 +237,109 @@ most 5 calls, between 16:27 and 17:07 local time, outside 07:17–07:27.
 - Production observation: compare `yesterday_estimate_vs_billed` on the net sensor for a
   few days; check the recorder load of the total on a real CT meter.
 - Then the next 2.3 milestones: the battery cost basis and the built-in card.
+
+## Addendum: review changes (2.3.0b2)
+
+The review accepted M24 with two changes. Section 7 already held the CI results and the
+tag at review time: CI green on `af445a3` and `v2.3.0b1` tagged (tag object `8f3aeae`).
+Since b1 was already tagged, this release is **2.3.0b2**. The `v2.3.0b1` tag is unchanged.
+
+### A. Staleness only for detected prices (review point 5)
+
+- `today.Side` has a new field `stale_check` (default true). `__init__._today_tracker`
+  sets it to false when the price's origin is `configured` (chosen in Sources), and true
+  when it was detected (Amber Express, Amber Electric).
+- `TodayTracker._price` takes the side and applies `PRICE_STALE` only when `stale_check`
+  is true. Unavailable, or not a number, still pauses either kind.
+- A detected price entity that the user picks explicitly in Sources counts as configured,
+  so it is not judged stale.
+- Test `test_staleness_only_for_detected_prices`, parametrized for `amber_express` and
+  `configured`:
+  - 20 minutes with no price report, then a reading. The detected price is stale: the
+    side pauses, the rate is unavailable, nothing is priced. The configured price is
+    not stale, and the reading is priced (0.30).
+  - Then the price goes `unavailable`, then `n/a`. Both kinds pause and the rate is
+    unavailable.
+
+### B. Live sensors write once a minute (review point 8)
+
+- `LiveCostSensor._live` writes only when the tracker reports the minute tick
+  (`hh:mm:59`) or when the sensor's availability changes. `LiveSensorDescription.every_change`
+  is removed.
+- The tracker still updates its totals on every counter or price change (unchanged).
+- The 5-minute boundary tick no longer signals a write: the `hh:mm:59` tick has just
+  done it. This also removes the rate's extra write at each boundary.
+- Consequences, documented:
+  - A change in the last second before a boundary (after the `:59` tick) is counted in
+    the next 5-minute bucket. The sum is unaffected.
+  - Attributes such as `paused` on the total and the net update with the state, so they
+    can lag by up to 60 s. Only the rate becomes unavailable at once.
+
+**Compiled 5-minute statistics** (`test_five_minute_statistics_follow_the_changes`,
+rewritten; real recorder, `do_adhoc_statistics`):
+- Setup: a counter updates every 5 s from 23:57:03 to 00:14:58 UTC, with the last change
+  in each period 2 s before the boundary. Import changes throughout; from 00:05, export
+  too. New prices arrive 2 s after the 00:05 and 00:10 boundaries, with a negative
+  feed-in price in the last period.
+- Ticks run at every `:59` and every boundary.
+- Every compiled bucket (23:55, 00:00, 00:05, 00:10) equals the hand-priced cost of the
+  changes in that period (abs 1e-9). The buckets sum to the total's state.
+- The recorder has exactly **18 state rows** each for Grid energy cost and Today's net
+  grid cost, all at second 59: 18 minutes, against 216 counter changes.
+
+**Rows per day, before and after.** The same driver ran against both versions: the
+`v2.3.0b1` tag in a scratch worktree, and this change. Import and export each update every
+5 s; prices are re-reported every 5 minutes; ticks run at `:59` and at the boundaries. It
+simulated 15 minutes, and the recorded state rows (`state_changes_during_period`) were
+multiplied by 96:
+
+| Sensor | 2.3.0b1 (15 min) | 2.3.0b2 (15 min) | b1 per day | b2 per day |
+|---|---|---|---|---|
+| Grid energy cost | 360 | 15 | 34,560 | 1,440 |
+| Today's net grid cost (estimated) | 360 | 15 | 34,560 | 1,440 |
+| Grid cost rate | 16 | 15 | 1,536 | 1,440 |
+
+- b1 wrote one row per counter change, and import and export change separately. A meter
+  with only one changing counter would give 17,280 a day on b1; b2 gives 1,440 either way.
+- The b1 run took 168 s of test time, against 7 s for b2, mostly recorder writes.
+
+### Tests
+
+- Changed in `tests/test_live_cost.py`, all because states are now written on the tick:
+  - New helper `_written` (runs every site's minute tick). Eight assertions that read a
+    sensor state straight after a counter change now call it first. They are in
+    `test_sources_units_and_feed_in_sign`, `test_export_without_a_feed_in_price`,
+    `test_net_sensor_compares_yesterday`, `test_live_entities_added_when_a_price_is_found`
+    (×2), `test_a_second_sites_entity_ids` and `test_restored_after_a_restart`.
+  - `test_each_change_is_priced_at_its_moment`: the boundary tick's signal is now
+    `False`.
+  - `test_live_entities`: the total and the net stay at their previous states until the
+    tick, and `paused` on the total updates at the tick.
+  - The statistics test was rewritten as above.
+- No other test file changed.
+- Full suite with coverage: **643 passed** (641 plus the two staleness cases), 0 skipped,
+  507 s; every module 100 %. After the run, the statistics test's cadence moved off the
+  tick second (from `:04`…`:59` to `:03`…`:58`, so it doesn't count a change in the tick's
+  own second as before it). `tests/test_live_cost.py` was re-run alone: 26 passed. Ruff
+  check and format: clean.
+
+### Docs and release
+
+- CHANGELOG `[2.3.0b2]` (b1 dated 2026-12-04).
+- `reports/release-notes-v2.3.0b2.md` (b1's notes with a "Since 2.3.0b1" section).
+- DESIGN section 24 (staleness, the write rule, the row figures) and milestone 24.
+- README and INSTALL.md (staleness, once a minute).
+- Manifest `2.3.0b2`.
+- CI on `d649a80` (the release commit): Validate with hassfest, HACS validation and Tests
+  all **success**. Tag: annotated `v2.3.0b2` (tag object `4b5eb78`) on `d649a80`, pushed.
+  No GitHub release created.
+- Next steps: the review points from section 5 that are still open (2, 3, 4, 6, 7, 9),
+  the screenshots, and production observation of `yesterday_estimate_vs_billed`.
+
+### Lab, live calls, state
+
+- **Lab:** not repeated for these two changes. The recorder behaviour is covered by the
+  compiled-statistics test above. VM 9102 is unchanged: stopped, snapshot `m24-lab`.
+- **Live Amber API calls:** none.
+- **Scratch:** the `v2.3.0b1` worktree used for the measurement is removed. The measurement
+  test exists only in the session scratchpad, never in the repository.

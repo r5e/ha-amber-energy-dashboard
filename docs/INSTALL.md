@@ -159,7 +159,9 @@ Its model line shows the network and the NMI's last four digits, for example
   <img src="images/new-sensors.png" alt="The sensors with the bill estimate and the export allowance on" width="236">
 
 - With a **grid meter** and a **live price**, **Today's cost so far (estimated)** and
-  **Today's feed-in so far (estimated)** appear here too ([Today so far](#today-so-far)).
+  **Today's feed-in so far (estimated)** appear here too ([Today so far](#today-so-far)),
+  and from 2.3 **Grid cost rate**, **Grid energy cost** and **Today's net grid cost
+  (estimated)** ([Live grid cost](#live-grid-cost)).
 - **Download diagnostics** produces a file for bug reports. Your API key, your NMI and
   the names you gave (the site, grid meters and appliances) are redacted from it.
 
@@ -500,9 +502,12 @@ live price**, its device gets:
 <img src="images/today-so-far.png" alt="The two Today so far sensors" width="198">
 
 They are estimates, for display only, and are never written into long-term statistics.
-Every 5 minutes the energy since the last 5-minute mark is priced at the price shown at
-the end of that interval. "Today" is the NEM day Amber bills (midnight to midnight AEST;
-during daylight saving, 01:00 to 01:00 local time).
+Each time the meter reports, the energy since its last reading is priced at the live price
+of that moment (2.3; 2.2 priced each 5-minute interval at the price shown at its end, which
+gives the same figure when the price changes only at the start of each interval). The
+sensors are updated every 5 minutes. "Today" is the NEM day Amber bills (midnight to
+midnight AEST; during daylight saving, 01:00 to 01:00 local time). They come from the same
+calculation as [live grid cost](#live-grid-cost), so the two always agree.
 
 - **Which sensors:** the grid meter's mapped sensors. Map the raw meter sensors (as the
   calibration offset needs).
@@ -527,9 +532,35 @@ during daylight saving, 01:00 to 01:00 local time).
   (`including_today_estimated_raw` is the same without the offset). It is shown once
   yesterday has been imported. `including_today_leaves_out` lists what the estimate can't
   see (for example the controlled load).
-- After a restart, energy used while Home Assistant was down is priced at the first price
-  seen afterwards (or dropped if the downtime spans midnight). A meter reset drops that
-  interval.
+- **Gaps** (2.3): while the meter's sensor or the price is unavailable, or the price hasn't
+  been reported for 15 minutes, nothing is priced; the energy since is priced at the first
+  price afterwards when the gap was at most 15 minutes (a restart of Home Assistant
+  included), and otherwise counted in `unpriced_kwh`. A meter reset is ignored.
+
+### Live grid cost
+
+From 2.3.0b1, the same site also gets three sensors that show what the grid is costing
+you now:
+
+- **Grid cost rate** (AUD/h): the cost of the last 5 minutes as a rate per hour; negative
+  while you earn. Unavailable while the meter or a price is unavailable or stale.
+- **Grid energy cost** (AUD): a running total of import cost minus export credit. Home
+  Assistant keeps 5-minute and hourly statistics of it, so a statistics graph (or another
+  dashboard) can show the grid cost per 5 minutes or per hour.
+- **Today's net grid cost (estimated)** (AUD): today's cost minus today's feed-in credit,
+  with yesterday's figure compared with the bill (`yesterday_estimate_vs_billed`).
+
+<!-- Screenshot needed: the site's device with the three live grid cost sensors. -->
+
+It needs the same as Today so far: a grid meter with its import on the general channel,
+and a general live price; for export credits, an export sensor on the meter and a feed-in
+price. Each change of the meter's counters is priced at the live price at that moment;
+a negative feed-in price (paying to export) makes exporting a cost. It leaves out the
+daily supply charge, the subscription, network export charges and the export allowance
+(the [bill estimate](#bill-estimate-optional) has those), and it is an estimate: live
+prices can differ from Amber's settled prices, and a CT clamp is least accurate at small
+loads. The README's [Live grid cost](../README.md#live-grid-cost-estimated) section lists
+the entity IDs and has a chart example.
 
 ## 6. Add it to the Energy dashboard
 

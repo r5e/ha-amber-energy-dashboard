@@ -44,6 +44,9 @@ What you get:
   yesterday's energy and cost, and optionally a solar-aware cost.
 - **Today so far (optional):** today's cost and feed-in estimated from your grid meter
   and a live price, until Amber's billed figures arrive.
+- **Live grid cost (optional, 2.3):** what the grid is costing you right now and over
+  any recent window (export credits subtracted), from the same estimate, with 5-minute
+  and hourly statistics for dashboards.
 - **Bill estimate (optional):** bill to date, projected bill and the previous bill,
   with your daily charges.
 - **Price series (optional):** an hourly price series.
@@ -136,6 +139,12 @@ leave the controlled-load connection's cost empty.
 
 Do **not** use "current price" here: that multiplies usage by a live price, and gives the
 approximate figures this integration exists to replace.
+
+**Live grid cost sensors** (2.3, with a grid meter and a live price; see [Live grid
+cost](#live-grid-cost-estimated)): **Grid cost rate**, **Grid energy cost** and **Today's
+net grid cost (estimated)**. These are estimates with a state class, so Home Assistant
+keeps their own 5-minute and hourly statistics (under the entity IDs). They are separate
+from the integration's statistics above, which stay the billed figures.
 
 **Display sensors** (these are not statistics, so they never disturb the history):
 - import status, last imported date, days behind, and next scheduled run;
@@ -296,13 +305,125 @@ picked up by itself within a few minutes.
 
 With a grid meter and a general live price, the site gets **Today's cost so far
 (estimated)** and, with an export and a feed-in price, **Today's feed-in so far
-(estimated)**: the meter's energy since midnight (NEM time), priced every 5 minutes at
-the live price. They are display estimates, never written into statistics. Once Amber
+(estimated)**: the meter's energy since midnight (NEM time), each reading priced at the
+live price of that moment (from 2.3; until then at the price at the end of each 5-minute
+interval). They are display estimates, never written into statistics. Once Amber
 publishes a day, the attribute `yesterday_estimate_vs_billed` shows that day's estimate
 against the bill, and the bill estimate's **Bill to date** gains
 `including_today_estimated`. The estimates apply the grid meter's calibration offset
 (`raw_estimate` shows them without it). See the
 [guide](docs/INSTALL.md#today-so-far).
+
+## Live grid cost (estimated)
+
+From 2.3.0b1. What the grid is costing you **right now**, and over any recent window,
+with export credits subtracted. It is worked out from the site's grid meter (the one
+Today so far uses) and the live prices, by the same calculation as Today so far, so the
+two always agree.
+
+**What it needs:** a [grid meter](#grid-meters-and-appliances) with its import on the
+general channel, and a general live price ([Sources](#today-so-far-estimated): Amber
+Express or Amber Electric, found by itself). For export credits, the meter also needs an
+export sensor and the site a feed-in live price. Without a feed-in price the export is
+not priced (`export_priced` is false) and everything still works for the import.
+
+**How it is worked out:** every time the meter's import or export counter goes up, the
+increase is priced at the live price **at that moment**: the import at the general price
+(a cost), the export at the feed-in price (a credit). A site can import and export in the
+same hour; each is priced as it happens, never netted. When the feed-in price is negative
+(you pay to export), exporting adds to the cost. The grid meter's calibration offset is
+applied as in Today so far. A 60-second tick keeps the offset correction and the rate
+moving when the counters are still.
+
+**Failing safe.** Nothing is ever assumed to be zero:
+- while a counter or a needed price is unavailable, or a price hasn't been reported for 15
+  minutes (stale), the rate is unavailable and the total pauses (attribute `paused` names
+  the input);
+- energy that arrives after a gap of up to 15 minutes (including a Home Assistant
+  restart) is priced at the first price afterwards; after a longer gap it is not priced,
+  and is counted in `unpriced_kwh` instead;
+- a counter that goes down (a replaced meter, a reloaded integration) is ignored, never
+  priced as a negative.
+
+**What it leaves out:** the daily supply charge, the Amber subscription, the network's
+export charges and the export allowance adjustment. The [bill estimate](#bill-estimate-optional)
+covers those.
+
+**It is an estimate.** Live 5-minute prices can differ from Amber's settled prices (the
+bill uses the settled ones), and a CT clamp's error matters most at small loads (the
+calibration offset corrects the average, not every moment). The billed figures in the
+integration's statistics remain the reference; **Today's net grid cost** compares
+yesterday's estimate with the bill (below).
+
+### The sensors (the dashboard contract)
+
+On the site's device. The entity IDs are stable: dashboards and other tools may rely on
+them.
+
+| Sensor | Entity ID (first site) | Unit | Class |
+|---|---|---|---|
+| Grid cost rate | `sensor.amber_energy_dashboard_grid_cost_rate` | AUD/h | measurement |
+| Grid energy cost | `sensor.amber_energy_dashboard_grid_energy_cost` | AUD | monetary, total |
+| Today's net grid cost (estimated) | `sensor.amber_energy_dashboard_today_net_grid_cost_estimated` | AUD | monetary, total (resets at the start of each NEM day) |
+
+A further site's sensors start with its device's name (the site name) instead, as it was
+when the site was added: for a site named "Beach house",
+`sensor.beach_house_grid_cost_rate`, `sensor.beach_house_grid_energy_cost` and
+`sensor.beach_house_today_net_grid_cost_estimated`. Renaming the site later doesn't
+change them.
+
+- **Grid cost rate:** the cost of the last 5 minutes, as a rate per hour (grid meters
+  have energy counters, not power, so it is not instantaneous). Negative while you earn.
+  Unavailable while an input is. Updated every minute.
+- **Grid energy cost:** the running total (import cost minus export credit) since live
+  grid cost started. It goes down while you export at a paid price. Restored after a
+  restart without a jump. Attributes: the lifetime import and export (`import_kwh`,
+  `import_cost`, `export_kwh`, `export_credit`), `unpriced_kwh`, `paused`, `offset_w`,
+  `since`, the `meter` and the `inputs`.
+- **Today's net grid cost (estimated):** Today so far's cost minus its feed-in credit, on
+  the NEM day. `yesterday_estimate_vs_billed` compares yesterday's net with Amber's billed
+  net (cost minus compensation) once the day is imported, with the same fields as Today so
+  far's comparison (`estimated_corrected`, `error_corrected`, `error_corrected_percent`,
+  the `_raw` ones, `billed`, `billed_kwh` as net kWh, `complete`), plus
+  `feed_in_estimated`.
+
+### Using the statistics in a chart
+
+Home Assistant keeps **5-minute statistics** for these sensors (for about 10 days, the
+recorder's `purge_keep_days`) and **hourly** ones for good. For Grid energy cost, the
+statistic's **change** in a period is that period's grid cost: one bar per 5 minutes, or
+per hour (the twelve 5-minute changes added up). The total is updated the moment the
+meter reports, so each change falls into the 5 minutes the energy was used in.
+
+A bar chart of the last day, one bar per 5 minutes:
+
+```yaml
+type: statistics-graph
+title: Grid cost per 5 minutes
+entities:
+  - sensor.amber_energy_dashboard_grid_energy_cost
+chart_type: bar
+period: 5minute
+stat_types:
+  - change
+days_to_show: 1
+```
+
+Use `period: hour` (or `day`) for larger bars. Another program can read the same data
+over Home Assistant's WebSocket API:
+
+```json
+{"id": 1, "type": "recorder/statistics_during_period",
+ "start_time": "2026-12-04T00:00:00Z",
+ "statistic_ids": ["sensor.amber_energy_dashboard_grid_energy_cost"],
+ "period": "5minute", "types": ["change"]}
+```
+
+Each row's `change` is that 5-minute period's cost in AUD (negative when the period
+earned more than it cost).
+
+<!-- Screenshot needed: the three sensors on the site's device, and the 5-minute bar
+chart above. -->
 
 ## Bill estimate (optional)
 

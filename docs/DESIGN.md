@@ -747,9 +747,13 @@ Each milestone ends with a written report and the maintainer's sign-off before t
     Repairs and services; the IDs stay in the report data, diagnostics and the log);
     monetary sensors never read −0.00; the bill card's money format.
 
+23. **2.2.0:** Today so far applies the calibration offset; the release.
+24. **2.3.0b1:** live grid cost (section 24), one engine with Today so far.
+
 ### Roadmap: 2.3
 
-Planned after the 2.2 release (decided at the M20 and M22 reviews):
+Planned after the 2.2 release (decided at the M20 and M22 reviews; live grid cost, the
+first beta, was added at the M23 review and is section 24):
 
 1. **The battery cost basis** for solar-aware appliance cost (section 22). Until then
    battery energy is valued at the import price, a documented limitation.
@@ -766,7 +770,9 @@ Planned after the 2.2 release (decided at the M20 and M22 reviews):
 
 ## 17. Carried-forward lessons (do not rediscover)
 
-- Never let a dashboard-facing statistic be derived from a live entity state.
+- Never let a dashboard-facing statistic be derived from a live entity state. (The one
+  deliberate exception is live grid cost, section 24: an estimate by design, under its own
+  entity IDs, never mixed with the billed statistics.)
 - An import overwrites existing rows at the same timestamps. A double run is a risk to
   correctness, not a harmless no-op.
 - A chunked, racing import lost about 87 kWh in the YAML era. Compute absolute sums
@@ -1176,7 +1182,10 @@ cost basis is planned for 2.3). The settings belong to the site sub-entry's opti
 - No sensor may be used twice in the step (`same_sensor`).
 
 **Today so far** (`today.TodayTracker`, one per site, when the site has a grid meter with
-a general-channel import and a general live price):
+a general-channel import and a general live price). From 2.3.0b1 it is computed by the
+live grid cost engine (section 24): the pricing moment and the gap rules below changed
+there; the values at each boundary are unchanged when prices change only at the start of
+each interval:
 - Sides: import (the meter's import sensor, general price) and export (the meter's export
   sensor and the feed-in price, when both exist).
 - Every 5 minutes on the UTC 5-minute boundaries, each side's energy since the previous
@@ -1390,3 +1399,94 @@ between leaves a migrated entry with the device and entities not yet moved. So s
 runs at **every** setup (`async_ensure_site_ownership`), before the platforms: no platform
 ever adds an entity whose sub-entry differs from its device's (the 2.0.x sensor-drop
 cause).
+
+---
+
+# Version 2.3
+
+## 24. Live grid cost (Milestone 24, 2.3.0b1)
+
+What the grid is costing right now and over any recent window, with export credits
+subtracted, from the site's grid meter and the live prices. A dashboard chart (a separate
+project) reads its 5-minute statistics, so **the entity IDs and the statistics are a
+contract**.
+
+**One engine** (`today.TodayTracker`, one per site): the same tracker computes Today so
+far (section 22) and live grid cost, from the same totals, so they never disagree. It
+exists when Today so far does (the site's Today so far grid meter, import on a general
+channel, and a general live price). A grid meter that isn't the site's Today so far meter
+gets no live cost (decision for the planning chat, M24 report).
+
+**Cost model:**
+- Import: each increase of the import counter × the general price at that moment = cost.
+- Export: each increase of the export counter × the feed-in price at that moment = credit.
+  The live price sensors (Amber Express, Amber Electric, and a configured sensor by
+  assumption) give the feed-in price positive when paid, so a negative feed-in price makes
+  the export a cost through the same sum. There is no sign option for a configured sensor.
+- Moment by moment, never netted: a change of a counter or a price evaluates that side
+  (its counter and its price); the 60-second tick (`hh:mm:59`) and the 5-minute boundary
+  (`hh:m0:00`/`hh:m5:00` UTC) evaluate both.
+- Out of scope: daily supply, the subscription, network export charges and the export
+  allowance adjustment (the bill estimate's).
+
+**Calibration offset:** as in section 22, decided per 5-minute interval (UTC boundaries):
+the interval's priced energy so far (`interval`) and the offset × the time since the last
+boundary give the correction (`offset_corrected`), applied provisionally between
+boundaries (so the total moves during flat periods) and committed at the boundary, priced
+at each side's last good price. The first boundary after a fresh start only starts the
+count (as 2.2.0's first tick took readings only). After a gap longer than the limit the
+correction starts at the current interval's boundary. Unknown offset: as measured.
+
+**Failing safe:**
+- A side pauses while its counter is unavailable (or not a number, or not energy) or its
+  price is unavailable or **stale**: not reported (`State.last_reported`) for more than
+  15 minutes (`PRICE_STALE`). Its last accepted reading is kept. Counters are not judged
+  stale (an export counter is legitimately flat all night); only unavailability and
+  downtime count as a counter gap.
+- Each side records its last good moment (`good_at`). Energy that arrives within 15 minutes
+  of it (`GAP_LIMIT`, a restart included) is priced at the first price afterwards; after a
+  longer gap it is added to `unpriced_kwh` (day and lifetime) and to nothing else.
+- A reading below the previous one (a reset) moves the baseline, unpriced.
+- A counter with no reading yet takes a baseline; energy after a baseline taken without a
+  price is unpriced.
+
+**Store** (`amber_energy_dashboard.<site key>_today`, version 1, fields added with
+defaults): the 2.2 fields plus `total` (lifetime AUD, committed), `lifetime` per side (kWh,
+amount, unpriced kWh), `interval` (the open interval's priced kWh per side), `since`, and
+per side `good_at` and `price`. A state saved by 2.2 takes its last boundary as each side's
+`good_at`.
+
+**Entities** (`sensor.LiveCostSensor`, on the site's device, following the dispatcher
+signal `amber_energy_dashboard_live_<site key>` sent after every change, so a tracker
+rebuilt for a price found later keeps the same entities):
+
+| Name | Unique ID | Entity ID (first site) | Unit | Class |
+|---|---|---|---|---|
+| Grid cost rate | `<site>_grid_cost_rate` | `sensor.amber_energy_dashboard_grid_cost_rate` | AUD/h | measurement |
+| Grid energy cost | `<site>_grid_energy_cost` | `sensor.amber_energy_dashboard_grid_energy_cost` | AUD | monetary, total |
+| Today's net grid cost (estimated) | `<site>_today_net_grid_cost` | `sensor.amber_energy_dashboard_today_net_grid_cost_estimated` | AUD | monetary, total, `last_reset` = NEM day start |
+
+- A further site's entity IDs use its device name's slug instead of
+  `amber_energy_dashboard` (as Today so far's), fixed when created.
+- **Rate:** grid meters have no power sensor, so the change of the total over the last 5
+  minutes (samples after every evaluation) per hour; unknown before a minute of samples;
+  unavailable while any side pauses; written on the timer ticks and when its availability
+  changes (not on every counter change).
+- **Total:** the committed total plus the open interval's provisional correction, at full
+  precision (rounded to 6 decimals; no "-0.00" snapping, which would distort the
+  statistics). Written after every change, so Home Assistant's 5-minute statistics put each
+  change in the period it happened in. Restored from the Store.
+- **Today's net:** import estimate minus export estimate for the NEM day (a finished day
+  from the history). `yesterday_estimate_vs_billed` (`today.compare_net`): the latest
+  history day before today that is imported, against Amber's billed net (the import
+  channel's cost minus the site's feed-in compensation; net kWh likewise), with
+  `_versus`'s fields for the corrected and raw estimates, `intervals` and
+  `offset_corrected_intervals` (the smaller side's), `unpriced_kwh`, `complete`, and
+  `feed_in_estimated` (the estimate had an export side).
+- Removed from the entity registry when the site can't have them (no tracker and no price
+  left to detect); added in place when a live price is found after setup.
+- Today so far's own sensors keep their 5-minute update and have no state class.
+
+**Diagnostics:** Today so far's snapshot gains `live` (total, rate, paused, lifetime
+figures, today's net and the net comparison); the meter name is redacted as before.
+
